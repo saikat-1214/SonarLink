@@ -196,7 +196,7 @@ export default function App() {
             </p>
           </div>
           <p className="text-xs text-slate-500 whitespace-nowrap">
-            48 kHz PCM · 2.0–19.3 kHz · Live TX / RX / Relay
+            48 kHz PCM · 2.0–18.6 kHz · Live TX / RX / Relay
           </p>
         </div>
 
@@ -239,7 +239,7 @@ export default function App() {
       <footer className="border-t border-slate-200 bg-white mt-8">
         <div className="max-w-[1360px] mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
           <span>SonarLink Lab — Acoustic Engineering &amp; Mesh Research Workbench</span>
-          <span>Use &ldquo;Audible Debug (2.0–3.6 kHz)&rdquo; to verify framing by ear before switching to 18 kHz.</span>
+          <span>Use &ldquo;Audible (2.0–2.9 kHz)&rdquo; first to verify framing by ear before switching to 16.5–18.6 kHz.</span>
         </div>
       </footer>
     </div>

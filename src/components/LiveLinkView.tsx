@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Lock, Mic, MicOff, Repeat, Send, ShieldCheck, Trash2, Volume2 } from 'lucide-react';
 import {
   encodeLiveFrame,
+  estimateLiveDurationSec,
   LIVE_BANDS,
   LIVE_MAX_PAYLOAD_BYTES,
   type LiveBandId,
@@ -48,6 +49,7 @@ export function LiveLinkView() {
   const [sending, setSending] = useState(false);
   const [sampleRate, setSampleRate] = useState(48000);
   const [micLevel, setMicLevel] = useState(0);
+  const [lastTiltDb, setLastTiltDb] = useState<number | null>(null);
   const [rxProgress, setRxProgress] = useState<number | null>(null);
   const [rxStatus, setRxStatus] = useState('Tap "Start Listening" on the receiving phone before sending.');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -78,7 +80,11 @@ export function LiveLinkView() {
     setRxProgress(null);
 
     if (!pkt.crcValid) {
-      setRxStatus(`Packet rejected (CRC-16 mismatch · corr ${pkt.peakCorr.toFixed(2)}). Ask sender to retry.`);
+      const hexPreview = bytesToHex(pkt.rawFrameBytes.slice(0, 10));
+      setLastTiltDb(pkt.tiltDb);
+      setRxStatus(
+        `Packet rejected (CRC-16 mismatch · corr ${pkt.peakCorr.toFixed(2)} · tilt ${pkt.tiltDb.toFixed(1)} dB). Try Lower Ultrasonic or Audible, move closer, and confirm both devices reloaded.`
+      );
       appendEntry({
         id: `${Date.now()}-bad`,
         direction: 'rejected',
@@ -87,8 +93,8 @@ export function LiveLinkView() {
         toNode: nodeLabel(pkt.meta.dstId),
         ttl: pkt.meta.ttl,
         encrypted: pkt.meta.encrypted,
-        text: 'Corrupted acoustic frame dropped (CRC-16 failed)',
-        meta: `Corr ${pkt.peakCorr.toFixed(2)} · Hamming fixed ${pkt.fecCorrectedBits} bits`,
+        text: `Corrupted acoustic frame dropped (CRC-16 failed · hdr ${hexPreview})`,
+        meta: `Corr ${pkt.peakCorr.toFixed(2)} · Tilt ${pkt.tiltDb.toFixed(1)} dB · Hamming fixed ${pkt.fecCorrectedBits} bits`,
       });
       return;
     }
@@ -169,7 +175,10 @@ export function LiveLinkView() {
       finalText = bytesToUtf8(pkt.payload);
     }
 
-    setRxStatus(`Decoded verified message from ${nodeLabel(pkt.meta.srcId)} (corr ${pkt.peakCorr.toFixed(2)}).`);
+    setLastTiltDb(pkt.tiltDb);
+    setRxStatus(
+      `Decoded verified message from ${nodeLabel(pkt.meta.srcId)} (corr ${pkt.peakCorr.toFixed(2)} · tilt ${pkt.tiltDb.toFixed(1)} dB).`
+    );
     appendEntry({
       id: `${Date.now()}-rx`,
       direction: 'received',
@@ -179,7 +188,7 @@ export function LiveLinkView() {
       ttl: pkt.meta.ttl,
       encrypted: pkt.meta.encrypted,
       text: finalText,
-      meta: `CRC-16 Pass · Hamming fixed ${pkt.fecCorrectedBits} · Corr ${pkt.peakCorr.toFixed(2)}`,
+      meta: `CRC-16 Pass · Hamming fixed ${pkt.fecCorrectedBits} · Corr ${pkt.peakCorr.toFixed(2)} · Tilt ${pkt.tiltDb.toFixed(1)} dB`,
     });
   };
 
@@ -188,6 +197,7 @@ export function LiveLinkView() {
     rxHandleRef.current = null;
     setListening(false);
     setMicLevel(0);
+    setLastTiltDb(null);
     setRxProgress(null);
     setRxStatus('Microphone listener stopped.');
   };
@@ -204,12 +214,15 @@ export function LiveLinkView() {
           setMicLevel(ev.rmsLevel);
         } else if (ev.type === 'sync_locked') {
           setRxProgress(0.05);
-          setRxStatus(`Chirp preamble detected (score ${(ev.corrScore ?? 0).toFixed(2)}). Decoding header...`);
+          setRxStatus(`Chirp preamble detected (score ${(ev.corrScore ?? 0).toFixed(2)}). Measuring speaker tilt...`);
+        } else if (ev.type === 'calibrated' && ev.tiltDb !== undefined) {
+          setLastTiltDb(ev.tiltDb);
+          setRxStatus(`Equalized speaker roll-off (f1/f0 tilt ${ev.tiltDb >= 0 ? '+' : ''}${ev.tiltDb.toFixed(1)} dB). Decoding header...`);
         } else if (ev.type === 'header_progress') {
           setRxProgress(ev.progress ?? 0);
         } else if (ev.type === 'header_rejected') {
           setRxProgress(null);
-          setRxStatus(`False trigger ignored: ${ev.reason}`);
+          setRxStatus(`Frame ignored: ${ev.reason}`);
         } else if (ev.type === 'packet' && ev.packet) {
           void handleDecodedPacket(ev.packet);
         }
@@ -225,6 +238,7 @@ export function LiveLinkView() {
 
   // Restart listener cleanly if band changes while active
   useEffect(() => {
+    setLastTiltDb(null);
     if (listening) {
       stopListening();
       setRxStatus(`Switched band to ${LIVE_BANDS[bandId].shortLabel}. Tap "Start Listening" to resume.`);
@@ -300,8 +314,7 @@ export function LiveLinkView() {
 
   const payloadEstBytes = utf8ToBytes(message.trim()).length + (encrypted ? 28 : 0);
   const spec = LIVE_BANDS[bandId];
-  const estDurationSec =
-    (spec.chirpMs + spec.guardMs + Math.ceil(((7 + Math.max(1, payloadEstBytes) + 2) * 8) / 4) * 7 * spec.symbolMs) / 1000;
+  const estDurationSec = estimateLiveDurationSec(spec, payloadEstBytes);
 
   return (
     <div className="space-y-6">
@@ -314,8 +327,8 @@ export function LiveLinkView() {
         <p className="text-xs text-slate-600 max-w-4xl leading-relaxed">
           Open this same app on two devices (phones or laptops) placed 0.3–2 m apart — no Wi-Fi, SIM card, or Bluetooth needed for transmission once the page is loaded.
           <strong className="text-slate-800"> Step 1:</strong> On the receiving device, set its ID (e.g. Phone B) and tap <strong>Start Listening</strong>.
-          <strong className="text-slate-800"> Step 2:</strong> On the sender (Phone A), pick the same frequency band, type a short message, turn volume to 80%, and tap <strong>Send Over Sound</strong>.
-          <strong className="text-slate-800"> Step 3:</strong> For multi-hop relay (A → B → C → D), enable <strong>Auto-Relay</strong> on Phone B &amp; C and send to Phone D.
+          <strong className="text-slate-800"> Step 2:</strong> On the sender (Phone A), pick the same frequency band (try <strong>Audible 2.0–2.9 kHz</strong> first), turn volume to 85%, and tap <strong>Send Over Sound</strong>.
+          <strong className="text-slate-800"> Step 3:</strong> For multi-hop relay (A → B → C → D), enable <strong>Auto-Relay</strong> on Phone B &amp; C and send to Phone D. Refresh both devices after deploying updates so both run the calibrated protocol.
         </p>
       </section>
 
@@ -499,7 +512,9 @@ export function LiveLinkView() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900">Acoustic Receiver Status</h3>
               <span className="font-mono tabular-nums text-xs text-slate-500">
-                {listening ? `Active · ${(sampleRate / 1000).toFixed(1)} kHz raw PCM` : 'Idle'}
+                {listening
+                  ? `Active · ${(sampleRate / 1000).toFixed(1)} kHz raw PCM${lastTiltDb !== null ? ` · tilt ${lastTiltDb >= 0 ? '+' : ''}${lastTiltDb.toFixed(1)} dB` : ''}`
+                  : 'Idle'}
               </span>
             </div>
 

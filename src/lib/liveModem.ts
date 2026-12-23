@@ -1,8 +1,12 @@
 /**
  * Real device-to-device acoustic modem (TX + streaming RX receiver + multi-hop relay framing).
- * Designed for genuine over-the-air smartphone/laptop speaker-to-microphone communication
- * using normalized linear chirp cross-correlation, Hann-windowed Goertzel BFSK demodulation,
- * Hamming(7,4) FEC, and CRC-16-CCITT packet verification.
+ * Upgrades for real smartphone/laptop speaker-to-microphone air gaps:
+ *   1. Phase-invariant quadrature linear chirp sync (auto-locks despite carrier phase shift)
+ *   2. Dedicated [cal0][cal1] reference tones after chirp -> exact per-packet f0/f1 tilt equalization
+ *      (eliminates -6 to -15 dB smartphone speaker/mic roll-off between low and high ultrasonic carriers!)
+ *   3. Multi-bin Goertzel peak detector ([f - 35 Hz, f, f + 35 Hz]) tolerating phone/laptop clock skew
+ *   4. Inner-window symbol gating (trims outer 16% edges) rejecting desk/wall multipath echo tails
+ *   5. Hamming(7,4) FEC + strict CRC-16-CCITT packet verification
  */
 
 import {
@@ -24,6 +28,7 @@ export interface LiveBandSpec {
   chirpEndHz: number;
   chirpMs: number;
   guardMs: number;
+  calToneMs: number;
   f0Hz: number;
   f1Hz: number;
   symbolMs: number;
@@ -33,42 +38,45 @@ export interface LiveBandSpec {
 export const LIVE_BANDS: Record<LiveBandId, LiveBandSpec> = {
   audible: {
     id: 'audible',
-    label: 'Audible (2.0–3.2 kHz · Most Reliable)',
-    shortLabel: '2.0–3.2 kHz',
-    chirpStartHz: 1500,
-    chirpEndHz: 3700,
+    label: 'Audible (2.0–2.9 kHz · Most Reliable)',
+    shortLabel: '2.0–2.9 kHz',
+    chirpStartHz: 1400,
+    chirpEndHz: 3500,
     chirpMs: 120,
     guardMs: 36,
-    f0Hz: 2100,
-    f1Hz: 3100,
-    symbolMs: 42,
+    calToneMs: 65,
+    f0Hz: 2000,
+    f1Hz: 2900,
+    symbolMs: 38,
     description: 'Strongest range on every phone speaker and mic (best for first two-phone test).',
   },
   low_ultra: {
     id: 'low_ultra',
-    label: 'Lower Ultrasonic (16.8–17.9 kHz)',
-    shortLabel: '16.8–17.9 kHz',
-    chirpStartHz: 16200,
-    chirpEndHz: 18400,
+    label: 'Lower Ultrasonic (16.5–17.3 kHz)',
+    shortLabel: '16.5–17.3 kHz',
+    chirpStartHz: 15900,
+    chirpEndHz: 17900,
     chirpMs: 130,
-    guardMs: 36,
-    f0Hz: 16800,
-    f1Hz: 17900,
+    guardMs: 38,
+    calToneMs: 70,
+    f0Hz: 16500,
+    f1Hz: 17300,
     symbolMs: 48,
-    description: 'Mostly inaudible on mid/flagship smartphones; keep volume at 75–90%.',
+    description: 'Flatter response on most Android/iPhone speakers; mostly inaudible.',
   },
   near_ultra: {
     id: 'near_ultra',
-    label: 'Near-Ultrasonic (18.2–19.3 kHz)',
-    shortLabel: '18.2–19.3 kHz',
-    chirpStartHz: 17600,
-    chirpEndHz: 19800,
+    label: 'Near-Ultrasonic (17.8–18.6 kHz)',
+    shortLabel: '17.8–18.6 kHz',
+    chirpStartHz: 17200,
+    chirpEndHz: 19200,
     chirpMs: 140,
-    guardMs: 36,
-    f0Hz: 18200,
-    f1Hz: 19300,
-    symbolMs: 55,
-    description: 'Inaudible to most adults; shorter range due to built-in speaker roll-off.',
+    guardMs: 38,
+    calToneMs: 75,
+    f0Hz: 17800,
+    f1Hz: 18600,
+    symbolMs: 52,
+    description: 'Stays below the steep 19 kHz+ speaker cliff while remaining inaudible to most adults.',
   },
 };
 
@@ -92,12 +100,10 @@ export interface LiveDecodedPacket {
   crcValid: boolean;
   fecCorrectedBits: number;
   peakCorr: number;
+  tiltDb: number;
   receivedAtMs: number;
 }
 
-/**
- * Generates a Hann-windowed linear chirp preamble for robust time synchronization.
- */
 export function buildLiveChirp(sampleRate: number, spec: LiveBandSpec): Float32Array {
   const n = Math.max(64, Math.round((sampleRate * spec.chirpMs) / 1000));
   const out = new Float32Array(n);
@@ -112,9 +118,6 @@ export function buildLiveChirp(sampleRate: number, spec: LiveBandSpec): Float32A
   return out;
 }
 
-/**
- * Encodes header + payload + CRC-16 into Hamming(7,4) channel bits for over-the-air TX.
- */
 export function encodeLiveFrame(params: {
   srcId: number;
   dstId: number;
@@ -149,9 +152,26 @@ export function encodeLiveFrame(params: {
   return { frameBytes, channelBits, crc };
 }
 
+function writeWindowedTone(
+  out: Float32Array,
+  offset: number,
+  length: number,
+  freqHz: number,
+  sampleRate: number,
+  gain: number
+): void {
+  const ramp = Math.max(8, Math.floor(length * 0.14));
+  for (let i = 0; i < length; i++) {
+    let env = 1;
+    if (i < ramp) env = 0.5 * (1 - Math.cos((Math.PI * i) / ramp));
+    else if (i >= length - ramp) env = 0.5 * (1 - Math.cos((Math.PI * (length - 1 - i)) / ramp));
+    out[offset + i] = Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * env * gain;
+  }
+}
+
 /**
- * Synthesizes a complete over-the-air PCM audio buffer:
- * [Lead-in silence] + [Chirp Preamble] + [Guard] + [BFSK Symbols] + [Tail silence]
+ * Synthesizes complete over-the-air PCM audio buffer:
+ * [Lead-in] + [Chirp Preamble] + [Guard] + [cal0 @ f0] + [cal1 @ f1] + [Guard] + [BFSK Symbols] + [Tail]
  */
 export function synthesizeLiveAudio(
   channelBits: number[],
@@ -162,27 +182,35 @@ export function synthesizeLiveAudio(
   const leadSamples = Math.round(sampleRate * 0.04);
   const chirp = buildLiveChirp(sampleRate, spec);
   const guardSamples = Math.round((sampleRate * spec.guardMs) / 1000);
+  const calSamples = Math.round((sampleRate * spec.calToneMs) / 1000);
   const symSamples = Math.max(32, Math.round((sampleRate * spec.symbolMs) / 1000));
-  const tailSamples = Math.round(sampleRate * 0.05);
-  const rampSamples = Math.max(8, Math.floor(symSamples * 0.14));
+  const tailSamples = Math.round(sampleRate * 0.06);
 
-  const total = leadSamples + chirp.length + guardSamples + channelBits.length * symSamples + tailSamples;
+  const total =
+    leadSamples +
+    chirp.length +
+    guardSamples +
+    calSamples * 2 +
+    guardSamples +
+    channelBits.length * symSamples +
+    tailSamples;
   const out = new Float32Array(total);
-  const gain = Math.max(0.05, Math.min(1.0, volume));
+  const gain = Math.max(0.05, Math.min(1.0, volume)) * 0.92;
 
   for (let i = 0; i < chirp.length; i++) {
-    out[leadSamples + i] = chirp[i] * gain * 0.92;
+    out[leadSamples + i] = chirp[i] * gain;
   }
 
   let cursor = leadSamples + chirp.length + guardSamples;
+  // Calibration tone for f0 and f1 so receiver equalizes speaker/mic roll-off per packet
+  writeWindowedTone(out, cursor, calSamples, spec.f0Hz, sampleRate, gain);
+  cursor += calSamples;
+  writeWindowedTone(out, cursor, calSamples, spec.f1Hz, sampleRate, gain);
+  cursor += calSamples + guardSamples;
+
   for (let b = 0; b < channelBits.length; b++) {
     const freq = channelBits[b] === 1 ? spec.f1Hz : spec.f0Hz;
-    for (let i = 0; i < symSamples; i++) {
-      let env = 1;
-      if (i < rampSamples) env = 0.5 * (1 - Math.cos((Math.PI * i) / rampSamples));
-      else if (i >= symSamples - rampSamples) env = 0.5 * (1 - Math.cos((Math.PI * (symSamples - 1 - i)) / rampSamples));
-      out[cursor + i] = Math.sin((2 * Math.PI * freq * i) / sampleRate) * env * gain * 0.92;
-    }
+    writeWindowedTone(out, cursor, symSamples, freq, sampleRate, gain);
     cursor += symSamples;
   }
 
@@ -190,23 +218,40 @@ export function synthesizeLiveAudio(
 }
 
 /**
- * Exact-frequency (non-rounded k) Hann-windowed Goertzel power detector.
- * Resilient to slight clock mismatch between sender and receiver smartphones.
+ * Estimates total audio duration (seconds) including preamble and calibration tones.
  */
-function exactGoertzelPower(samples: Float32Array, start: number, len: number, freqHz: number, sampleRate: number): number {
+export function estimateLiveDurationSec(spec: LiveBandSpec, payloadBytes: number): number {
+  const totalBytes = LIVE_HEADER_BYTES + Math.max(1, payloadBytes) + 2;
+  const channelBits = Math.ceil((totalBytes * 8) / 4) * 7;
+  const ms = 40 + spec.chirpMs + spec.guardMs * 2 + spec.calToneMs * 2 + channelBits * spec.symbolMs + 60;
+  return ms / 1000;
+}
+
+/**
+ * Exact-frequency Hann-windowed Goertzel power detector with edge trimming to reject room echoes.
+ */
+function exactGoertzelPower(
+  samples: Float32Array,
+  start: number,
+  len: number,
+  freqHz: number,
+  sampleRate: number,
+  edgeFrac = 0.16
+): number {
+  const edge = Math.floor(len * edgeFrac);
+  const s0 = Math.max(0, start + edge);
+  const s1 = Math.min(samples.length, start + len - edge);
+  const activeLen = s1 - s0;
+  if (activeLen < 8) return 0;
+
   const omega = (2 * Math.PI * freqHz) / sampleRate;
   const coeff = 2 * Math.cos(omega);
   let q1 = 0;
   let q2 = 0;
-  const denom = Math.max(1, len - 1);
-  // Ignore outer 10% guard edges to reduce multipath smear from adjacent symbol
-  const edge = Math.floor(len * 0.08);
-  const s0 = start + edge;
-  const s1 = start + len - edge;
-  const activeLen = Math.max(1, s1 - s0);
+  const denom = Math.max(1, activeLen - 1);
 
   for (let i = s0; i < s1; i++) {
-    const w = 0.5 * (1 - Math.cos((2 * Math.PI * (i - s0)) / Math.max(1, activeLen - 1)));
+    const w = 0.5 * (1 - Math.cos((2 * Math.PI * (i - s0)) / denom));
     const x = samples[i] * w;
     const q0 = coeff * q1 - q2 + x;
     q2 = q1;
@@ -214,17 +259,49 @@ function exactGoertzelPower(samples: Float32Array, start: number, len: number, f
   }
   const real = q1 - q2 * Math.cos(omega);
   const imag = q2 * Math.sin(omega);
-  return (real * real + imag * imag) / (denom * denom);
+  return Math.max(0, real * real + imag * imag) / (denom * denom);
 }
 
 /**
- * Streaming acoustic receiver state machine:
- *   idle -> chirp_refine -> rx_header -> rx_body -> (emits decoded packet) -> idle
+ * Multi-bin Goertzel detector tolerating ±35 Hz clock skew or slight Doppler shift between devices.
  */
+function robustTonePower(
+  samples: Float32Array,
+  start: number,
+  len: number,
+  centerFreqHz: number,
+  sampleRate: number
+): number {
+  const pCenter = exactGoertzelPower(samples, start, len, centerFreqHz, sampleRate);
+  const pLow = exactGoertzelPower(samples, start, len, centerFreqHz - 35, sampleRate);
+  const pHigh = exactGoertzelPower(samples, start, len, centerFreqHz + 35, sampleRate);
+  return Math.max(pCenter, pLow, pHigh);
+}
+
+/**
+ * Finer 5-bin sweep used once per packet on longer calibration tones so ±20–45 Hz clock skew
+ * never lands in a Hann-window notch during tilt estimation.
+ */
+function robustCalPower(
+  samples: Float32Array,
+  start: number,
+  len: number,
+  centerFreqHz: number,
+  sampleRate: number
+): number {
+  let maxP = 0;
+  for (const offset of [-40, -20, 0, 20, 40]) {
+    const p = exactGoertzelPower(samples, start, len, centerFreqHz + offset, sampleRate);
+    if (p > maxP) maxP = p;
+  }
+  return maxP;
+}
+
 export interface LiveReceiverEvent {
-  type: 'level' | 'sync_locked' | 'header_progress' | 'header_rejected' | 'packet';
+  type: 'level' | 'sync_locked' | 'calibrated' | 'header_progress' | 'header_rejected' | 'packet';
   rmsLevel?: number;
   corrScore?: number;
+  tiltDb?: number;
   progress?: number;
   reason?: string;
   packet?: LiveDecodedPacket;
@@ -237,9 +314,10 @@ export class LiveAcousticReceiver {
   private readonly chirpCos: Float32Array;
   private readonly chirpEnergy: number;
   private readonly guardSamples: number;
+  private readonly calSamples: number;
   private readonly symSamples: number;
 
-  // Persistent 2nd-order Butterworth high-pass filter state (kills speech & rumble <14 kHz for ultrasound)
+  // Persistent 2nd-order Butterworth high-pass filter (kills speech/HVAC rumble)
   private hpB0 = 1;
   private hpB1 = 0;
   private hpB2 = 0;
@@ -249,9 +327,15 @@ export class LiveAcousticReceiver {
   private hpZ2 = 0;
 
   private buf: Float32Array = new Float32Array(0);
-  private state: 'idle' | 'rx_header' | 'rx_body' = 'idle';
+  private state: 'idle' | 'rx_cal' | 'rx_header' | 'rx_body' = 'idle';
   private peakCorr = 0;
   private cooldownSamples = 0;
+
+  // Per-packet calibrated channel gains (f0 vs f1 roll-off compensation)
+  private calStartOffset = 0;
+  private cal0Power = 1;
+  private cal1Power = 1;
+  private tiltDb = 0;
 
   private expectedHeader: LivePacketMeta | null = null;
   private expectedTotalBits = LIVE_HEADER_CHANNEL_BITS;
@@ -273,10 +357,10 @@ export class LiveAcousticReceiver {
     this.onEvent = onEvent;
     this.corrThreshold = corrThreshold;
     this.guardSamples = Math.round((sampleRate * spec.guardMs) / 1000);
+    this.calSamples = Math.round((sampleRate * spec.calToneMs) / 1000);
     this.symSamples = Math.max(32, Math.round((sampleRate * spec.symbolMs) / 1000));
     this.downsampleStep = sampleRate >= 40000 ? 4 : 2;
 
-    // Build quadrature (sin & cos) chirp templates for phase-invariant envelope lock
     const n = Math.max(64, Math.round((sampleRate * spec.chirpMs) / 1000));
     this.chirpSin = new Float32Array(n);
     this.chirpCos = new Float32Array(n);
@@ -295,15 +379,14 @@ export class LiveAcousticReceiver {
     }
     this.chirpEnergy = Math.max(1e-6, e);
 
-    // Configure 2nd-order Butterworth high-pass filter
     const fc = spec.id === 'audible' ? 900 : Math.max(12000, spec.chirpStartHz - 1800);
     const w0 = (2 * Math.PI * fc) / sampleRate;
     const cosW0 = Math.cos(w0);
     const alpha = Math.sin(w0) / Math.SQRT2;
     const a0 = 1 + alpha;
-    this.hpB0 = ((1 + cosW0) / 2) / a0;
+    this.hpB0 = (1 + cosW0) / 2 / a0;
     this.hpB1 = -(1 + cosW0) / a0;
-    this.hpB2 = ((1 + cosW0) / 2) / a0;
+    this.hpB2 = (1 + cosW0) / 2 / a0;
     this.hpA1 = (-2 * cosW0) / a0;
     this.hpA2 = (1 - alpha) / a0;
   }
@@ -314,6 +397,10 @@ export class LiveAcousticReceiver {
     this.expectedHeader = null;
     this.capturedBits = [];
     this.bodyStartOffset = 0;
+    this.calStartOffset = 0;
+    this.cal0Power = 1;
+    this.cal1Power = 1;
+    this.tiltDb = 0;
     this.cooldownSamples = 0;
     this.hpZ1 = 0;
     this.hpZ2 = 0;
@@ -336,9 +423,6 @@ export class LiveAcousticReceiver {
     return out;
   }
 
-  /**
-   * Phase-invariant normalized quadrature cross-correlation score in [0, 1].
-   */
   private normalizedCorrAt(offset: number): number {
     let dotI = 0;
     let dotQ = 0;
@@ -352,14 +436,16 @@ export class LiveAcousticReceiver {
       sigE += s * s;
     }
     if (sigE < 1e-6) return 0;
-    // Scale by sqrt(2) because signal energy divides across I/Q
     return Math.min(1, Math.hypot(dotI, dotQ) / Math.sqrt(sigE * this.chirpEnergy));
   }
 
   private demodSingleBit(startIdx: number): number {
-    const p0 = exactGoertzelPower(this.buf, startIdx, this.symSamples, this.spec.f0Hz, this.sampleRate);
-    const p1 = exactGoertzelPower(this.buf, startIdx, this.symSamples, this.spec.f1Hz, this.sampleRate);
-    return p1 >= p0 ? 1 : 0;
+    const raw0 = robustTonePower(this.buf, startIdx, this.symSamples, this.spec.f0Hz, this.sampleRate);
+    const raw1 = robustTonePower(this.buf, startIdx, this.symSamples, this.spec.f1Hz, this.sampleRate);
+    // Normalize each frequency by its measured calibration tone power to cancel speaker roll-off tilt
+    const n0 = raw0 / Math.max(1e-7, this.cal0Power);
+    const n1 = raw1 / Math.max(1e-7, this.cal1Power);
+    return n1 >= n0 ? 1 : 0;
   }
 
   public pushSamples(rawChunk: Float32Array): void {
@@ -388,7 +474,6 @@ export class LiveAcousticReceiver {
       if (this.buf.length < cLen + searchMargin) return;
 
       const scanEnd = this.buf.length - cLen - searchMargin;
-      // Coarse step of ~0.25 ms never skips the quadrature chirp envelope lobe (width ~0.45–0.9 ms)
       const coarseStep = Math.max(4, Math.floor(this.sampleRate * 0.00025));
       let bestOffset = -1;
       let bestScore = 0;
@@ -417,11 +502,12 @@ export class LiveAcousticReceiver {
         }
 
         this.peakCorr = fineScore;
-        this.bodyStartOffset = fineBest + cLen + this.guardSamples;
+        this.calStartOffset = fineBest + cLen + this.guardSamples;
+        this.bodyStartOffset = this.calStartOffset + this.calSamples * 2 + this.guardSamples;
         this.capturedBits = [];
         this.expectedHeader = null;
         this.expectedTotalBits = LIVE_HEADER_CHANNEL_BITS;
-        this.state = 'rx_header';
+        this.state = 'rx_cal';
         this.onEvent({ type: 'sync_locked', corrScore: fineScore });
       } else {
         const keep = cLen + searchMargin;
@@ -432,7 +518,28 @@ export class LiveAcousticReceiver {
       }
     }
 
-    // Consume available symbol windows
+    if (this.state === 'rx_cal') {
+      if (this.buf.length < this.calStartOffset + this.calSamples * 2) return;
+
+      const p0 = robustCalPower(this.buf, this.calStartOffset, this.calSamples, this.spec.f0Hz, this.sampleRate);
+      const p1 = robustCalPower(
+        this.buf,
+        this.calStartOffset + this.calSamples,
+        this.calSamples,
+        this.spec.f1Hz,
+        this.sampleRate
+      );
+
+      // Clamp equalization ratio to [-18 dB, +18 dB] so pure noise never explodes weights
+      const safeP0 = Math.max(1e-7, p0);
+      const ratio = Math.max(0.015, Math.min(64, p1 / safeP0));
+      this.cal0Power = safeP0;
+      this.cal1Power = safeP0 * ratio;
+      this.tiltDb = 10 * Math.log10(ratio);
+      this.state = 'rx_header';
+      this.onEvent({ type: 'calibrated', tiltDb: this.tiltDb });
+    }
+
     while (this.state === 'rx_header' || this.state === 'rx_body') {
       const nextBitStart = this.bodyStartOffset + this.capturedBits.length * this.symSamples;
       if (this.buf.length < nextBitStart + this.symSamples) break;
@@ -454,8 +561,8 @@ export class LiveAcousticReceiver {
             this.onEvent({
               type: 'header_rejected',
               reason: syncOk
-                ? `Invalid length (${payloadLen} B)`
-                : `Sync mismatch (0x${(hdrBytes[0] ?? 0).toString(16).toUpperCase()})`,
+                ? `Invalid length (${payloadLen} B · tilt ${this.tiltDb.toFixed(1)} dB)`
+                : `Sync mismatch (0x${(hdrBytes[0] ?? 0).toString(16).toUpperCase()} · tilt ${this.tiltDb.toFixed(1)} dB)`,
             });
             this.state = 'idle';
             this.buf = this.buf.slice(Math.min(this.buf.length, this.bodyStartOffset + this.symSamples));
@@ -471,7 +578,7 @@ export class LiveAcousticReceiver {
             encrypted: (hdrBytes[5] & 0x01) !== 0,
             payloadLength: payloadLen,
           };
-          const totalFrameBytes = LIVE_HEADER_BYTES + payloadLen + 2; // + CRC16
+          const totalFrameBytes = LIVE_HEADER_BYTES + payloadLen + 2;
           this.expectedTotalBits = Math.ceil((totalFrameBytes * 8) / 4) * 7;
           this.state = 'rx_body';
         }
@@ -496,11 +603,11 @@ export class LiveAcousticReceiver {
             crcValid: rxCrc === calcCrc && frameBytes[0] === PACKET_SYNC,
             fecCorrectedBits: correctedCount,
             peakCorr: this.peakCorr,
+            tiltDb: this.tiltDb,
             receivedAtMs: Date.now(),
           };
           this.onEvent({ type: 'packet', packet });
 
-          // Reset to idle with short guard cooldown so speaker reverb doesn't re-trigger
           const endIdx = this.bodyStartOffset + this.expectedTotalBits * this.symSamples;
           this.buf = this.buf.slice(Math.min(this.buf.length, endIdx));
           this.state = 'idle';
