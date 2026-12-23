@@ -1,0 +1,6 @@
+{
+  "name": "SonarLink Lab",
+  "description": "AI-assisted ultrasonic offline smartphone communication workbench, live Web Audio acoustic modem, multi-hop mesh simulator, and engineering blueprint.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,593 @@
+import { useEffect, useRef, useState } from 'react';
+import { Lock, Mic, MicOff, Repeat, Send, ShieldCheck, Trash2, Volume2 } from 'lucide-react';
+import {
+  encodeLiveFrame,
+  LIVE_BANDS,
+  LIVE_MAX_PAYLOAD_BYTES,
+  type LiveBandId,
+  type LiveDecodedPacket,
+} from '../lib/liveModem';
+import { playLiveAcousticPacket, startLiveAcousticReceiver, type LiveRxHandle } from '../lib/audioEngine';
+import { decryptAesGcm, encryptAesGcm } from '../lib/crypto';
+import { bytesToHex, bytesToUtf8, utf8ToBytes } from '../lib/protocol';
+import { PWAInstallControl } from './PWAInstallBanner';
+
+interface LiveMessageEntry {
+  id: string;
+  direction: 'sent' | 'received' | 'relayed' | 'rejected';
+  time: string;
+  fromNode: string;
+  toNode: string;
+  ttl: number;
+  encrypted: boolean;
+  text: string;
+  meta: string;
+}
+
+const NODE_OPTIONS = [
+  { id: 1, name: 'Phone A' },
+  { id: 2, name: 'Phone B' },
+  { id: 3, name: 'Phone C' },
+  { id: 4, name: 'Phone D' },
+];
+
+const nodeLabel = (id: number) => NODE_OPTIONS.find((n) => n.id === id)?.name ?? `Node ${id}`;
+
+export function LiveLinkView() {
+  const [myNodeId, setMyNodeId] = useState(1);
+  const [dstNodeId, setDstNodeId] = useState(2);
+  const [bandId, setBandId] = useState<LiveBandId>('audible');
+  const [message, setMessage] = useState('Hello offline!');
+  const [encrypted, setEncrypted] = useState(false);
+  const [passphrase, setPassphrase] = useState('sonar-key-2026');
+  const [autoRelay, setAutoRelay] = useState(true);
+  const [ttl, setTtl] = useState(3);
+  const [volume, setVolume] = useState(0.85);
+
+  const [listening, setListening] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sampleRate, setSampleRate] = useState(48000);
+  const [micLevel, setMicLevel] = useState(0);
+  const [rxProgress, setRxProgress] = useState<number | null>(null);
+  const [rxStatus, setRxStatus] = useState('Tap "Start Listening" on the receiving phone before sending.');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [seqCounter, setSeqCounter] = useState(1);
+  const [history, setHistory] = useState<LiveMessageEntry[]>([]);
+
+  const rxHandleRef = useRef<LiveRxHandle | null>(null);
+  const seenPacketsRef = useRef<Set<string>>(new Set());
+  const stateRef = useRef({ myNodeId, passphrase, autoRelay, bandId, volume });
+
+  useEffect(() => {
+    stateRef.current = { myNodeId, passphrase, autoRelay, bandId, volume };
+  }, [myNodeId, passphrase, autoRelay, bandId, volume]);
+
+  useEffect(() => {
+    return () => {
+      rxHandleRef.current?.stop();
+    };
+  }, []);
+
+  const appendEntry = (entry: LiveMessageEntry) => {
+    setHistory((prev) => [entry, ...prev].slice(0, 40));
+  };
+
+  const handleDecodedPacket = async (pkt: LiveDecodedPacket) => {
+    const time = new Date().toLocaleTimeString([], { hour12: false });
+    const { myNodeId: selfId, passphrase: key, autoRelay: relayOn, bandId: activeBand, volume: vol } = stateRef.current;
+    setRxProgress(null);
+
+    if (!pkt.crcValid) {
+      setRxStatus(`Packet rejected (CRC-16 mismatch · corr ${pkt.peakCorr.toFixed(2)}). Ask sender to retry.`);
+      appendEntry({
+        id: `${Date.now()}-bad`,
+        direction: 'rejected',
+        time,
+        fromNode: nodeLabel(pkt.meta.srcId),
+        toNode: nodeLabel(pkt.meta.dstId),
+        ttl: pkt.meta.ttl,
+        encrypted: pkt.meta.encrypted,
+        text: 'Corrupted acoustic frame dropped (CRC-16 failed)',
+        meta: `Corr ${pkt.peakCorr.toFixed(2)} · Hamming fixed ${pkt.fecCorrectedBits} bits`,
+      });
+      return;
+    }
+
+    const dedupeKey = `${pkt.meta.srcId}:${pkt.meta.seq}`;
+    if (seenPacketsRef.current.has(dedupeKey)) {
+      setRxStatus(`Ignored duplicate packet #${pkt.meta.seq} from ${nodeLabel(pkt.meta.srcId)}.`);
+      return;
+    }
+    seenPacketsRef.current.add(dedupeKey);
+
+    const isForMe = pkt.meta.dstId === selfId || pkt.meta.dstId === 0;
+    const shouldRelay = !isForMe && relayOn && pkt.meta.ttl > 0;
+
+    if (shouldRelay) {
+      const nextTtl = pkt.meta.ttl - 1;
+      const cipherPreview = bytesToHex(pkt.payload.slice(0, 12));
+      setRxStatus(`Relaying packet #${pkt.meta.seq} blindly (${nodeLabel(pkt.meta.srcId)} → ${nodeLabel(pkt.meta.dstId)})...`);
+      appendEntry({
+        id: `${Date.now()}-relay`,
+        direction: 'relayed',
+        time,
+        fromNode: nodeLabel(pkt.meta.srcId),
+        toNode: nodeLabel(pkt.meta.dstId),
+        ttl: nextTtl,
+        encrypted: pkt.meta.encrypted,
+        text: pkt.meta.encrypted ? `Blind relay ciphertext: ${cipherPreview}…` : bytesToUtf8(pkt.payload),
+        meta: `Forwarded w/ TTL ${nextTtl} · Hamming fixed ${pkt.fecCorrectedBits}`,
+      });
+
+      // Half-duplex backoff before re-transmitting through this device's speaker
+      setTimeout(() => {
+        void (async () => {
+          try {
+            rxHandleRef.current?.setPaused(true);
+            const { channelBits } = encodeLiveFrame({
+              srcId: pkt.meta.srcId,
+              dstId: pkt.meta.dstId,
+              seq: pkt.meta.seq,
+              ttl: nextTtl,
+              encrypted: pkt.meta.encrypted,
+              payload: pkt.payload,
+            });
+            const played = await playLiveAcousticPacket(channelBits, activeBand, vol);
+            setTimeout(() => {
+              rxHandleRef.current?.setPaused(false);
+              setRxStatus(`Relay finished forwarding #${pkt.meta.seq}. Listening again.`);
+            }, Math.ceil(played.durationSec * 1000) + 180);
+          } catch {
+            rxHandleRef.current?.setPaused(false);
+          }
+        })();
+      }, 450);
+      return;
+    }
+
+    // Destination node (or broadcast): decrypt if AES-256-GCM enabled
+    let finalText = '';
+    if (pkt.meta.encrypted) {
+      const dec = await decryptAesGcm(pkt.payload, key);
+      if (!dec.ok) {
+        setRxStatus(`Received encrypted packet #${pkt.meta.seq}, but decryption failed (check key).`);
+        appendEntry({
+          id: `${Date.now()}-keyerr`,
+          direction: 'rejected',
+          time,
+          fromNode: nodeLabel(pkt.meta.srcId),
+          toNode: nodeLabel(pkt.meta.dstId),
+          ttl: pkt.meta.ttl,
+          encrypted: true,
+          text: dec.error ?? 'Wrong decryption key',
+          meta: `CRC Pass · AES-GCM Auth Failed`,
+        });
+        return;
+      }
+      finalText = dec.plaintext;
+    } else {
+      finalText = bytesToUtf8(pkt.payload);
+    }
+
+    setRxStatus(`Decoded verified message from ${nodeLabel(pkt.meta.srcId)} (corr ${pkt.peakCorr.toFixed(2)}).`);
+    appendEntry({
+      id: `${Date.now()}-rx`,
+      direction: 'received',
+      time,
+      fromNode: nodeLabel(pkt.meta.srcId),
+      toNode: nodeLabel(pkt.meta.dstId),
+      ttl: pkt.meta.ttl,
+      encrypted: pkt.meta.encrypted,
+      text: finalText,
+      meta: `CRC-16 Pass · Hamming fixed ${pkt.fecCorrectedBits} · Corr ${pkt.peakCorr.toFixed(2)}`,
+    });
+  };
+
+  const stopListening = () => {
+    rxHandleRef.current?.stop();
+    rxHandleRef.current = null;
+    setListening(false);
+    setMicLevel(0);
+    setRxProgress(null);
+    setRxStatus('Microphone listener stopped.');
+  };
+
+  const handleToggleListen = async () => {
+    setErrorMsg(null);
+    if (listening) {
+      stopListening();
+      return;
+    }
+    try {
+      const handle = await startLiveAcousticReceiver(bandId, (ev) => {
+        if (ev.type === 'level' && ev.rmsLevel !== undefined) {
+          setMicLevel(ev.rmsLevel);
+        } else if (ev.type === 'sync_locked') {
+          setRxProgress(0.05);
+          setRxStatus(`Chirp preamble detected (score ${(ev.corrScore ?? 0).toFixed(2)}). Decoding header...`);
+        } else if (ev.type === 'header_progress') {
+          setRxProgress(ev.progress ?? 0);
+        } else if (ev.type === 'header_rejected') {
+          setRxProgress(null);
+          setRxStatus(`False trigger ignored: ${ev.reason}`);
+        } else if (ev.type === 'packet' && ev.packet) {
+          void handleDecodedPacket(ev.packet);
+        }
+      });
+      rxHandleRef.current = handle;
+      setSampleRate(handle.sampleRate);
+      setListening(true);
+      setRxStatus(`Listening on ${LIVE_BANDS[bandId].shortLabel} at ${(handle.sampleRate / 1000).toFixed(1)} kHz (unprocessed mic).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to access microphone.');
+    }
+  };
+
+  // Restart listener cleanly if band changes while active
+  useEffect(() => {
+    if (listening) {
+      stopListening();
+      setRxStatus(`Switched band to ${LIVE_BANDS[bandId].shortLabel}. Tap "Start Listening" to resume.`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bandId]);
+
+  const handleSend = async () => {
+    setErrorMsg(null);
+    const trimmed = message.trim();
+    if (!trimmed) {
+      setErrorMsg('Type a message to transmit.');
+      return;
+    }
+    if (encrypted && passphrase.trim().length < 4) {
+      setErrorMsg('Encryption passphrase must be at least 4 characters.');
+      return;
+    }
+
+    let payloadBytes: Uint8Array;
+    if (encrypted) {
+      const enc = await encryptAesGcm(trimmed, passphrase);
+      payloadBytes = enc.combined;
+    } else {
+      payloadBytes = utf8ToBytes(trimmed);
+    }
+
+    if (payloadBytes.length > LIVE_MAX_PAYLOAD_BYTES) {
+      setErrorMsg(`Message too long for one acoustic burst (${payloadBytes.length} / ${LIVE_MAX_PAYLOAD_BYTES} B max${encrypted ? ' including 28 B AES-GCM overhead' : ''}).`);
+      return;
+    }
+
+    setSending(true);
+    const seq = seqCounter;
+    setSeqCounter((s) => (s >= 250 ? 1 : s + 1));
+
+    try {
+      // Mute local mic while transmitting so device doesn't receive its own speaker
+      rxHandleRef.current?.setPaused(true);
+      const { channelBits } = encodeLiveFrame({
+        srcId: myNodeId,
+        dstId: dstNodeId,
+        seq,
+        ttl,
+        encrypted,
+        payload: payloadBytes,
+      });
+      seenPacketsRef.current.add(`${myNodeId}:${seq}`);
+      const played = await playLiveAcousticPacket(channelBits, bandId, volume);
+
+      appendEntry({
+        id: `${Date.now()}-tx`,
+        direction: 'sent',
+        time: new Date().toLocaleTimeString([], { hour12: false }),
+        fromNode: nodeLabel(myNodeId),
+        toNode: nodeLabel(dstNodeId),
+        ttl,
+        encrypted,
+        text: trimmed,
+        meta: `${played.durationSec.toFixed(1)} s · ${channelBits.length} ch bits · ${LIVE_BANDS[bandId].shortLabel}`,
+      });
+
+      setTimeout(() => {
+        rxHandleRef.current?.setPaused(false);
+        setSending(false);
+      }, Math.ceil(played.durationSec * 1000) + 180);
+    } catch (err) {
+      rxHandleRef.current?.setPaused(false);
+      setSending(false);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to play acoustic packet.');
+    }
+  };
+
+  const payloadEstBytes = utf8ToBytes(message.trim()).length + (encrypted ? 28 : 0);
+  const spec = LIVE_BANDS[bandId];
+  const estDurationSec =
+    (spec.chirpMs + spec.guardMs + Math.ceil(((7 + Math.max(1, payloadEstBytes) + 2) * 8) / 4) * 7 * spec.symbolMs) / 1000;
+
+  return (
+    <div className="space-y-6">
+      {/* Quick 3-step setup guide */}
+      <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-base font-semibold text-slate-900">Real Device-to-Device Offline Audio Link</h2>
+          <PWAInstallControl />
+        </div>
+        <p className="text-xs text-slate-600 max-w-4xl leading-relaxed">
+          Open this same app on two devices (phones or laptops) placed 0.3–2 m apart — no Wi-Fi, SIM card, or Bluetooth needed for transmission once the page is loaded.
+          <strong className="text-slate-800"> Step 1:</strong> On the receiving device, set its ID (e.g. Phone B) and tap <strong>Start Listening</strong>.
+          <strong className="text-slate-800"> Step 2:</strong> On the sender (Phone A), pick the same frequency band, type a short message, turn volume to 80%, and tap <strong>Send Over Sound</strong>.
+          <strong className="text-slate-800"> Step 3:</strong> For multi-hop relay (A → B → C → D), enable <strong>Auto-Relay</strong> on Phone B &amp; C and send to Phone D.
+        </p>
+      </section>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Send & Device Settings */}
+        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="live-self-id" className="block text-xs font-medium text-slate-700 mb-1">
+                This device is
+              </label>
+              <select
+                id="live-self-id"
+                value={myNodeId}
+                onChange={(e) => setMyNodeId(Number(e.target.value))}
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900"
+              >
+                {NODE_OPTIONS.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="live-dst-id" className="block text-xs font-medium text-slate-700 mb-1">
+                Send to
+              </label>
+              <select
+                id="live-dst-id"
+                value={dstNodeId}
+                onChange={(e) => setDstNodeId(Number(e.target.value))}
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900"
+              >
+                {NODE_OPTIONS.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="live-band" className="block text-xs font-medium text-slate-700 mb-1">
+              Acoustic frequency band (must match on both devices)
+            </label>
+            <select
+              id="live-band"
+              value={bandId}
+              onChange={(e) => setBandId(e.target.value as LiveBandId)}
+              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900"
+            >
+              {Object.values(LIVE_BANDS).map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-[11px] text-slate-500 mt-1">{spec.description}</p>
+          </div>
+
+          <div>
+            <label htmlFor="live-message" className="block text-xs font-medium text-slate-700 mb-1">
+              Message to transmit over air
+            </label>
+            <textarea
+              id="live-message"
+              rows={2}
+              maxLength={80}
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              placeholder="Keep short for faster bursts (e.g. Hello!)"
+              className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+            />
+            <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-500 mt-1">
+              <span>{payloadEstBytes} / {LIVE_MAX_PAYLOAD_BYTES} bytes on air</span>
+              <span>Est. audio ~{estDurationSec.toFixed(1)} s</span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div>
+              <div className="flex justify-between mb-1">
+                <label htmlFor="live-vol" className="font-medium text-slate-700">Speaker volume</label>
+                <span className="font-mono tabular-nums">{Math.round(volume * 100)}%</span>
+              </div>
+              <input
+                id="live-vol"
+                type="range"
+                min={0.2}
+                max={1}
+                step={0.05}
+                value={volume}
+                onChange={(e) => setVolume(Number(e.target.value))}
+                className="w-full"
+              />
+            </div>
+            <div>
+              <div className="flex justify-between mb-1">
+                <label htmlFor="live-ttl" className="font-medium text-slate-700">Max hops (TTL)</label>
+                <span className="font-mono tabular-nums">{ttl}</span>
+              </div>
+              <input
+                id="live-ttl"
+                type="range"
+                min={1}
+                max={5}
+                step={1}
+                value={ttl}
+                onChange={(e) => setTtl(Number(e.target.value))}
+                className="w-full"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2 pt-2 border-t border-slate-100 text-xs text-slate-700">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={encrypted}
+                onChange={(e) => setEncrypted(e.target.checked)}
+              />
+              Encrypt with AES-256-GCM (adds 28 bytes; relays cannot read)
+            </label>
+            {encrypted && (
+              <input
+                type="text"
+                aria-label="Shared encryption passphrase"
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                placeholder="Shared passphrase (same on sender & destination)"
+                className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs text-slate-900"
+              />
+            )}
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoRelay}
+                onChange={(e) => setAutoRelay(e.target.checked)}
+              />
+              Act as relay node (forward packets meant for other phones)
+            </label>
+          </div>
+
+          {errorMsg && (
+            <p role="alert" className="text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded px-3 py-2">
+              {errorMsg}
+            </p>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => void handleSend()}
+              className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 transition-colors"
+            >
+              {sending ? <Volume2 className="w-4 h-4" /> : <Send className="w-4 h-4" />}
+              {sending ? 'Transmitting...' : 'Send Over Sound'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleListen()}
+              className={`inline-flex items-center justify-center gap-2 rounded-md border px-4 py-3 text-sm font-semibold transition-colors ${
+                listening
+                  ? 'border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  : 'border-slate-300 bg-white text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              {listening ? 'Stop Listening' : 'Start Listening'}
+            </button>
+          </div>
+        </section>
+
+        {/* Right: Live Receiver Status & Transcript */}
+        <section className="lg:col-span-7 space-y-4">
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-900">Acoustic Receiver Status</h3>
+              <span className="font-mono tabular-nums text-xs text-slate-500">
+                {listening ? `Active · ${(sampleRate / 1000).toFixed(1)} kHz raw PCM` : 'Idle'}
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-500">
+                <span>In-band microphone energy</span>
+                <span>{Math.round(micLevel * 100)}%</span>
+              </div>
+              <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                <div
+                  className="h-full bg-blue-600 transition-all duration-75"
+                  style={{ width: `${Math.round(micLevel * 100)}%` }}
+                />
+              </div>
+            </div>
+
+            {rxProgress !== null && (
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-[11px] font-mono tabular-nums text-emerald-700">
+                  <span>Decoding incoming packet</span>
+                  <span>{Math.round(rxProgress * 100)}%</span>
+                </div>
+                <div className="w-full h-2 bg-emerald-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-600 transition-all duration-75"
+                    style={{ width: `${Math.round(rxProgress * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <p className="text-xs font-mono text-slate-700 bg-slate-50 border border-slate-200 rounded px-3 py-2">
+              {rxStatus}
+            </p>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">Live Message Log</h3>
+              <button
+                type="button"
+                disabled={history.length === 0}
+                onClick={() => setHistory([])}
+                className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900 disabled:opacity-40"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Clear
+              </button>
+            </div>
+
+            {history.length === 0 ? (
+              <p className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md">
+                No acoustic messages exchanged yet. Open this app on a second device, tap &ldquo;Start Listening&rdquo;, and send a message.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-[380px] overflow-y-auto">
+                {history.map((item) => (
+                  <div
+                    key={item.id}
+                    className={`rounded-md border p-3 text-xs space-y-1 ${
+                      item.direction === 'received'
+                        ? 'border-emerald-200 bg-emerald-50/60'
+                        : item.direction === 'relayed'
+                        ? 'border-amber-200 bg-amber-50/60'
+                        : item.direction === 'rejected'
+                        ? 'border-rose-200 bg-rose-50/60'
+                        : 'border-blue-200 bg-blue-50/50'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-600">
+                      <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
+                        {item.direction === 'received' && <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />}
+                        {item.direction === 'relayed' && <Repeat className="w-3.5 h-3.5 text-amber-700" />}
+                        {item.direction === 'sent' && <Send className="w-3.5 h-3.5 text-blue-700" />}
+                        {item.encrypted && <Lock className="w-3 h-3 text-slate-500" />}
+                        {item.direction.toUpperCase()} · {item.fromNode} → {item.toNode}
+                      </span>
+                      <span>{item.time}</span>
+                    </div>
+                    <p className="text-sm font-medium text-slate-900 break-words">{item.text}</p>
+                    <p className="text-[11px] font-mono text-slate-500">{item.meta}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
