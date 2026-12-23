@@ -16,6 +16,7 @@ import {
   LiveAcousticReceiver,
   synthesizeLiveAudio,
   type LiveBandId,
+  type LiveBandSpec,
   type LiveReceiverEvent,
 } from './liveModem';
 
@@ -139,12 +140,16 @@ export async function startMicMonitor(): Promise<MicMonitorHandle> {
   };
 }
 
+function resolveLiveSpec(band: LiveBandId | LiveBandSpec): LiveBandSpec {
+  return typeof band === 'string' ? LIVE_BANDS[band] : band;
+}
+
 /**
  * Plays a pre-encoded live acoustic packet (chirp + guard + BFSK symbols) through the device speaker.
  */
 export async function playLiveAcousticPacket(
   channelBits: number[],
-  bandId: LiveBandId,
+  band: LiveBandId | LiveBandSpec,
   volume = 0.85
 ): Promise<{ durationSec: number; sampleRate: number }> {
   const ctx = getAudioContext();
@@ -152,7 +157,7 @@ export async function playLiveAcousticPacket(
     await ctx.resume();
   }
   const sr = ctx.sampleRate;
-  const pcm = synthesizeLiveAudio(channelBits, sr, LIVE_BANDS[bandId], volume);
+  const pcm = synthesizeLiveAudio(channelBits, sr, resolveLiveSpec(band), volume);
   const buffer = ctx.createBuffer(1, pcm.length, sr);
   buffer.getChannelData(0).set(pcm);
 
@@ -169,7 +174,7 @@ export async function playLiveAcousticPacket(
  * reach the receiving phone's microphone via the live dual-carrier bars.
  */
 export async function playDiagnosticTonePair(
-  bandId: LiveBandId,
+  band: LiveBandId | LiveBandSpec,
   volume = 0.85
 ): Promise<{ durationSec: number; sampleRate: number }> {
   const ctx = getAudioContext();
@@ -177,7 +182,7 @@ export async function playDiagnosticTonePair(
     await ctx.resume();
   }
   const sr = ctx.sampleRate;
-  const spec = LIVE_BANDS[bandId];
+  const spec = resolveLiveSpec(band);
   const toneSamples = Math.round(sr * 0.7);
   const gapSamples = Math.round(sr * 0.2);
   const total = toneSamples * 2 + gapSamples;
@@ -215,7 +220,7 @@ export interface LiveRxHandle {
  * Opens the raw unprocessed microphone stream and feeds PCM chunks continuously into LiveAcousticReceiver.
  */
 export async function startLiveAcousticReceiver(
-  bandId: LiveBandId,
+  band: LiveBandId | LiveBandSpec,
   onEvent: (ev: LiveReceiverEvent) => void
 ): Promise<LiveRxHandle> {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -236,7 +241,7 @@ export async function startLiveAcousticReceiver(
   }
 
   const sr = ctx.sampleRate;
-  const receiver = new LiveAcousticReceiver(sr, LIVE_BANDS[bandId], onEvent, 0.3);
+  const receiver = new LiveAcousticReceiver(sr, resolveLiveSpec(band), onEvent, 0.3);
   const source = ctx.createMediaStreamSource(stream);
   // ScriptProcessorNode works reliably across Android Chrome, Desktop Chrome, and iOS Safari
   const processor = ctx.createScriptProcessor(4096, 1, 1);

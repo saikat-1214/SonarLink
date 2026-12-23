@@ -18,7 +18,10 @@ import {
   PACKET_SYNC,
 } from './protocol';
 
-export type LiveBandId = 'audible' | 'low_ultra' | 'near_ultra';
+export type LiveBandId = 'audible' | 'low_ultra' | 'near_ultra' | 'custom';
+
+export const CUSTOM_MIN_HZ = 1;
+export const CUSTOM_MAX_HZ = 20000;
 
 export interface LiveBandSpec {
   id: LiveBandId;
@@ -33,6 +36,65 @@ export interface LiveBandSpec {
   f1Hz: number;
   symbolMs: number;
   description: string;
+}
+
+export function formatFreqLabel(hz: number): string {
+  const rounded = Math.round(hz);
+  if (rounded < 1000) return `${rounded} Hz`;
+  const khz = rounded / 1000;
+  return `${khz.toFixed(rounded % 100 === 0 ? 1 : 2)} kHz`;
+}
+
+/**
+ * Builds a valid LiveBandSpec for any user-selected f0/f1 pair between 1 Hz and 20 kHz.
+ * Adapts chirp span, guard interval, and symbol timing honestly for narrow gaps or low frequencies.
+ */
+export function buildCustomLiveBand(f0InputHz: number, f1InputHz: number, sampleRate = 48000): LiveBandSpec {
+  const nyquistSafe = Math.min(CUSTOM_MAX_HZ, Math.floor(sampleRate * 0.46));
+  const clampHz = (v: number) => {
+    const n = Number.isFinite(v) ? Math.round(v) : 2000;
+    return Math.max(CUSTOM_MIN_HZ, Math.min(nyquistSafe, n));
+  };
+
+  const f0Hz = clampHz(f0InputHz);
+  let f1Hz = clampHz(f1InputHz);
+  if (f1Hz === f0Hz) {
+    f1Hz = f0Hz + 500 <= nyquistSafe ? f0Hz + 500 : Math.max(CUSTOM_MIN_HZ, f0Hz - 500);
+  }
+
+  const low = Math.min(f0Hz, f1Hz);
+  const high = Math.max(f0Hz, f1Hz);
+  const gap = high - low;
+
+  const chirpPad = Math.min(600, Math.max(20, Math.round(gap * 0.55)));
+  const chirpStartHz = Math.max(CUSTOM_MIN_HZ, low - chirpPad);
+  const chirpEndHz = Math.min(nyquistSafe, high + chirpPad);
+
+  let symbolMs = low >= 12000 ? 40 : 32;
+  if (gap < 100) symbolMs = 120;
+  else if (gap < 250) symbolMs = 70;
+  else if (gap < 400) symbolMs = 50;
+  if (low < 200) symbolMs = Math.max(symbolMs, 80);
+
+  const calToneMs = Math.max(65, Math.min(140, Math.round(symbolMs * 1.8)));
+  const chirpMs = low < 300 ? 220 : 130;
+  const guardMs = low < 300 ? 50 : 38;
+  const shortLabel = `${formatFreqLabel(f0Hz)} / ${formatFreqLabel(f1Hz)}`;
+
+  return {
+    id: 'custom',
+    label: 'Custom Manual (1 Hz – 20 kHz)',
+    shortLabel,
+    chirpStartHz,
+    chirpEndHz: chirpEndHz > chirpStartHz ? chirpEndHz : Math.min(nyquistSafe, chirpStartHz + 100),
+    chirpMs,
+    guardMs,
+    calToneMs,
+    f0Hz,
+    f1Hz,
+    symbolMs,
+    description: 'Set exact f0 and f1 frequencies manually. Both devices must match the same values.',
+  };
 }
 
 export const LIVE_BANDS: Record<LiveBandId, LiveBandSpec> = {
@@ -78,6 +140,7 @@ export const LIVE_BANDS: Record<LiveBandId, LiveBandSpec> = {
     symbolMs: 44,
     description: 'Stays below the steep 19 kHz+ speaker cliff while remaining inaudible to most adults.',
   },
+  custom: buildCustomLiveBand(4000, 5200, 48000),
 };
 
 export const LIVE_PROTOCOL_VERSION = 'v3-dll';
@@ -268,16 +331,22 @@ function exactGoertzelPower(
 /**
  * Multi-bin Goertzel detector tolerating ±35 Hz clock skew or slight Doppler shift between devices.
  */
+function clampDetectorFreq(hz: number, sampleRate: number): number {
+  return Math.max(1, Math.min(sampleRate * 0.48, hz));
+}
+
 function robustTonePower(
   samples: Float32Array,
   start: number,
   len: number,
   centerFreqHz: number,
-  sampleRate: number
+  sampleRate: number,
+  spreadHz = 35
 ): number {
-  const pCenter = exactGoertzelPower(samples, start, len, centerFreqHz, sampleRate);
-  const pLow = exactGoertzelPower(samples, start, len, centerFreqHz - 35, sampleRate);
-  const pHigh = exactGoertzelPower(samples, start, len, centerFreqHz + 35, sampleRate);
+  const safeSpread = Math.min(spreadHz, Math.max(2, Math.floor(centerFreqHz * 0.15)));
+  const pCenter = exactGoertzelPower(samples, start, len, clampDetectorFreq(centerFreqHz, sampleRate), sampleRate);
+  const pLow = exactGoertzelPower(samples, start, len, clampDetectorFreq(centerFreqHz - safeSpread, sampleRate), sampleRate);
+  const pHigh = exactGoertzelPower(samples, start, len, clampDetectorFreq(centerFreqHz + safeSpread, sampleRate), sampleRate);
   return Math.max(pCenter, pLow, pHigh);
 }
 
@@ -290,11 +359,14 @@ function robustCalPower(
   start: number,
   len: number,
   centerFreqHz: number,
-  sampleRate: number
+  sampleRate: number,
+  spreadHz = 40
 ): number {
+  const safeSpread = Math.min(spreadHz, Math.max(2, Math.floor(centerFreqHz * 0.15)));
+  const half = safeSpread * 0.5;
   let maxP = 0;
-  for (const offset of [-40, -20, 0, 20, 40]) {
-    const p = exactGoertzelPower(samples, start, len, centerFreqHz + offset, sampleRate);
+  for (const offset of [-safeSpread, -half, 0, half, safeSpread]) {
+    const p = exactGoertzelPower(samples, start, len, clampDetectorFreq(centerFreqHz + offset, sampleRate), sampleRate);
     if (p > maxP) maxP = p;
   }
   return maxP;
@@ -324,7 +396,9 @@ export class LiveAcousticReceiver {
   private readonly calSamples: number;
   private readonly symSamples: number;
 
-  // Persistent 2nd-order Butterworth high-pass filter (kills speech/HVAC rumble)
+  // Persistent 2nd-order Butterworth high-pass filter (bypassed for low custom frequencies <= 200 Hz)
+  private readonly hpBypassed: boolean;
+  private readonly binSpreadHz: number;
   private hpB0 = 1;
   private hpB1 = 0;
   private hpB2 = 0;
@@ -388,16 +462,33 @@ export class LiveAcousticReceiver {
     }
     this.chirpEnergy = Math.max(1e-6, e);
 
-    const fc = spec.id === 'audible' ? 900 : Math.max(12000, spec.chirpStartHz - 1800);
-    const w0 = (2 * Math.PI * fc) / sampleRate;
-    const cosW0 = Math.cos(w0);
-    const alpha = Math.sin(w0) / Math.SQRT2;
-    const a0 = 1 + alpha;
-    this.hpB0 = (1 + cosW0) / 2 / a0;
-    this.hpB1 = -(1 + cosW0) / a0;
-    this.hpB2 = (1 + cosW0) / 2 / a0;
-    this.hpA1 = (-2 * cosW0) / a0;
-    this.hpA2 = (1 - alpha) / a0;
+    const lowTone = Math.min(spec.f0Hz, spec.f1Hz, spec.chirpStartHz);
+    const gap = Math.abs(spec.f1Hz - spec.f0Hz);
+    this.binSpreadHz = Math.min(35, Math.max(2, Math.floor(gap * 0.12)));
+
+    let fc: number | null = null;
+    if (spec.id === 'audible') {
+      fc = 900;
+    } else if (spec.id === 'low_ultra' || spec.id === 'near_ultra') {
+      fc = Math.max(12000, spec.chirpStartHz - 1800);
+    } else if (lowTone > 200) {
+      fc = Math.max(20, Math.min(lowTone * 0.45, spec.chirpStartHz - 200));
+    }
+
+    if (fc === null) {
+      this.hpBypassed = true;
+    } else {
+      this.hpBypassed = false;
+      const w0 = (2 * Math.PI * fc) / sampleRate;
+      const cosW0 = Math.cos(w0);
+      const alpha = Math.sin(w0) / Math.SQRT2;
+      const a0 = 1 + alpha;
+      this.hpB0 = (1 + cosW0) / 2 / a0;
+      this.hpB1 = -(1 + cosW0) / a0;
+      this.hpB2 = (1 + cosW0) / 2 / a0;
+      this.hpA1 = (-2 * cosW0) / a0;
+      this.hpA2 = (1 - alpha) / a0;
+    }
   }
 
   public reset(): void {
@@ -418,6 +509,7 @@ export class LiveAcousticReceiver {
   }
 
   private preFilter(input: Float32Array): Float32Array {
+    if (this.hpBypassed) return input;
     const out = new Float32Array(input.length);
     let z1 = this.hpZ1;
     let z2 = this.hpZ2;
@@ -451,8 +543,8 @@ export class LiveAcousticReceiver {
   }
 
   private demodSingleBit(startIdx: number): number {
-    const raw0 = robustTonePower(this.buf, startIdx, this.symSamples, this.spec.f0Hz, this.sampleRate);
-    const raw1 = robustTonePower(this.buf, startIdx, this.symSamples, this.spec.f1Hz, this.sampleRate);
+    const raw0 = robustTonePower(this.buf, startIdx, this.symSamples, this.spec.f0Hz, this.sampleRate, this.binSpreadHz);
+    const raw1 = robustTonePower(this.buf, startIdx, this.symSamples, this.spec.f1Hz, this.sampleRate, this.binSpreadHz);
     // Normalize each frequency by its measured calibration tone power to cancel speaker roll-off tilt
     const n0 = raw0 / Math.max(1e-9, this.cal0Power);
     const n1 = raw1 / Math.max(1e-9, this.cal1Power);
@@ -471,8 +563,8 @@ export class LiveAcousticReceiver {
     if (currStart - shift < 0 || currStart + this.symSamples + shift > this.buf.length) return;
 
     const targetHz = currBit === 1 ? this.spec.f1Hz : this.spec.f0Hz;
-    const earlyPow = robustTonePower(this.buf, currStart - shift, this.symSamples, targetHz, this.sampleRate);
-    const latePow = robustTonePower(this.buf, currStart + shift, this.symSamples, targetHz, this.sampleRate);
+    const earlyPow = robustTonePower(this.buf, currStart - shift, this.symSamples, targetHz, this.sampleRate, this.binSpreadHz);
+    const latePow = robustTonePower(this.buf, currStart + shift, this.symSamples, targetHz, this.sampleRate, this.binSpreadHz);
     const total = earlyPow + latePow;
     if (total <= 1e-10) return;
 
@@ -563,13 +655,15 @@ export class LiveAcousticReceiver {
     if (this.state === 'rx_cal') {
       if (this.buf.length < this.calStartOffset + this.calSamples * 2) return;
 
-      const p0 = robustCalPower(this.buf, this.calStartOffset, this.calSamples, this.spec.f0Hz, this.sampleRate);
+      const calSpread = Math.min(40, Math.max(2, Math.floor(Math.abs(this.spec.f1Hz - this.spec.f0Hz) * 0.12)));
+      const p0 = robustCalPower(this.buf, this.calStartOffset, this.calSamples, this.spec.f0Hz, this.sampleRate, calSpread);
       const p1 = robustCalPower(
         this.buf,
         this.calStartOffset + this.calSamples,
         this.calSamples,
         this.spec.f1Hz,
-        this.sampleRate
+        this.sampleRate,
+        calSpread
       );
       // Estimate in-band noise floor at midpoint frequency (zero extra airtime)
       const midHz = 0.5 * (this.spec.f0Hz + this.spec.f1Hz);

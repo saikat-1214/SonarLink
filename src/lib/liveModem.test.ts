@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildCustomLiveBand,
   encodeLiveFrame,
+  formatFreqLabel,
   LIVE_BANDS,
   LiveAcousticReceiver,
   synthesizeLiveAudio,
@@ -237,4 +239,57 @@ test('LiveAcousticReceiver tracks ±0.35% sample clock drift across a 40-byte en
     assert.equal(pkt.meta.payloadLength, 40);
     assert.deepEqual(pkt.payload, payload);
   }
+});
+
+test('buildCustomLiveBand clamps 1 Hz–20 kHz, formats labels, and round-trips custom bands', () => {
+  assert.equal(formatFreqLabel(12), '12 Hz');
+  assert.equal(formatFreqLabel(850), '850 Hz');
+  assert.equal(formatFreqLabel(18500), '18.5 kHz');
+  assert.equal(formatFreqLabel(18250), '18.25 kHz');
+
+  const clamped = buildCustomLiveBand(0, 25000, 48000);
+  assert.equal(clamped.f0Hz, 1);
+  assert.equal(clamped.f1Hz, 20000);
+
+  const distinct = buildCustomLiveBand(5000, 5000, 48000);
+  assert.notEqual(distinct.f0Hz, distinct.f1Hz);
+
+  // Round-trip a custom mid-band pair (6000 / 7200 Hz)
+  const sr = 48000;
+  const customSpec = buildCustomLiveBand(6000, 7200, sr);
+  const { channelBits } = encodeLiveFrame({
+    srcId: 1,
+    dstId: 2,
+    seq: 21,
+    ttl: 2,
+    encrypted: false,
+    payload: utf8ToBytes('CUSTOM OK'),
+  });
+  const tx = synthesizeLiveAudio(channelBits, sr, customSpec, 0.85);
+  const air = new Float32Array(tx.length + Math.floor(sr * 0.4));
+  air.set(tx, Math.floor(sr * 0.1));
+
+  let received: LiveDecodedPacket | null = null;
+  const rx = new LiveAcousticReceiver(sr, customSpec, (ev) => {
+    if (ev.type === 'packet' && ev.packet) received = ev.packet;
+  });
+  feedInChunks(rx, air, 4096);
+  assert.ok(received !== null);
+  const pkt = received as LiveDecodedPacket;
+  assert.equal(pkt.crcValid, true);
+  assert.equal(bytesToUtf8(pkt.payload), 'CUSTOM OK');
+
+  // Low-frequency custom band (120 / 260 Hz) must bypass HPF and decode cleanly
+  const lowSpec = buildCustomLiveBand(120, 260, sr);
+  const txLow = synthesizeLiveAudio(channelBits, sr, lowSpec, 0.85);
+  const airLow = new Float32Array(txLow.length + Math.floor(sr * 0.5));
+  airLow.set(txLow, Math.floor(sr * 0.1));
+
+  let lowReceived: LiveDecodedPacket | null = null;
+  const rxLow = new LiveAcousticReceiver(sr, lowSpec, (ev) => {
+    if (ev.type === 'packet' && ev.packet) lowReceived = ev.packet;
+  });
+  feedInChunks(rxLow, airLow, 4096);
+  assert.ok(lowReceived !== null, 'Expected low-frequency custom band to decode cleanly with HPF bypassed');
+  assert.equal((lowReceived as LiveDecodedPacket).crcValid, true);
 });

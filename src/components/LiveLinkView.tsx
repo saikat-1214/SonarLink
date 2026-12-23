@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Lock, Mic, MicOff, Repeat, Send, ShieldCheck, Square, Trash2, Upload, Volume2 } from 'lucide-react';
 import {
+  buildCustomLiveBand,
+  CUSTOM_MAX_HZ,
+  CUSTOM_MIN_HZ,
   encodeLiveFrame,
   estimateLiveDurationSec,
+  formatFreqLabel,
   LIVE_BANDS,
   LIVE_MAX_PAYLOAD_BYTES,
   LIVE_PROTOCOL_VERSION,
@@ -49,6 +53,21 @@ const NODE_OPTIONS = [
 ];
 
 const AUTO_SPEAK_KEY = 'sonarlink_autospeak_v1';
+const CUSTOM_FREQ_KEY = 'sonarlink_custom_freq_v1';
+
+const loadSavedCustomFreqs = (): { f0: number; f1: number } => {
+  try {
+    const raw = localStorage.getItem(CUSTOM_FREQ_KEY);
+    if (!raw) return { f0: 4000, f1: 5200 };
+    const parsed = JSON.parse(raw) as { f0?: number; f1?: number };
+    return {
+      f0: typeof parsed.f0 === 'number' && Number.isFinite(parsed.f0) ? parsed.f0 : 4000,
+      f1: typeof parsed.f1 === 'number' && Number.isFinite(parsed.f1) ? parsed.f1 : 5200,
+    };
+  } catch {
+    return { f0: 4000, f1: 5200 };
+  }
+};
 
 const nodeLabel = (id: number) => NODE_OPTIONS.find((n) => n.id === id)?.name ?? `Node ${id}`;
 
@@ -56,6 +75,8 @@ export function LiveLinkView() {
   const [myNodeId, setMyNodeId] = useState(1);
   const [dstNodeId, setDstNodeId] = useState(2);
   const [bandId, setBandId] = useState<LiveBandId>('audible');
+  const [customF0Hz, setCustomF0Hz] = useState<number>(() => loadSavedCustomFreqs().f0);
+  const [customF1Hz, setCustomF1Hz] = useState<number>(() => loadSavedCustomFreqs().f1);
   const [message, setMessage] = useState('Hello offline!');
   const [encrypted, setEncrypted] = useState(false);
   const [passphrase, setPassphrase] = useState('sonar-key-2026');
@@ -96,15 +117,18 @@ export function LiveLinkView() {
   const [seqCounter, setSeqCounter] = useState(1);
   const [history, setHistory] = useState<LiveMessageEntry[]>([]);
 
+  const activeSpec =
+    bandId === 'custom' ? buildCustomLiveBand(customF0Hz, customF1Hz, sampleRate) : LIVE_BANDS[bandId];
+
   const rxHandleRef = useRef<LiveRxHandle | null>(null);
   const dictationRef = useRef<DictationHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const seenPacketsRef = useRef<Set<string>>(new Set());
-  const stateRef = useRef({ myNodeId, passphrase, autoRelay, autoSpeak, bandId, volume });
+  const stateRef = useRef({ myNodeId, passphrase, autoRelay, autoSpeak, activeSpec, volume });
 
   useEffect(() => {
-    stateRef.current = { myNodeId, passphrase, autoRelay, autoSpeak, bandId, volume };
-  }, [myNodeId, passphrase, autoRelay, autoSpeak, bandId, volume]);
+    stateRef.current = { myNodeId, passphrase, autoRelay, autoSpeak, activeSpec, volume };
+  }, [myNodeId, passphrase, autoRelay, autoSpeak, activeSpec, volume]);
 
   useEffect(() => {
     try {
@@ -113,6 +137,14 @@ export function LiveLinkView() {
       // ignore storage errors
     }
   }, [autoSpeak]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CUSTOM_FREQ_KEY, JSON.stringify({ f0: customF0Hz, f1: customF1Hz }));
+    } catch {
+      // ignore storage errors
+    }
+  }, [customF0Hz, customF1Hz]);
 
   useEffect(() => {
     return () => {
@@ -151,7 +183,7 @@ export function LiveLinkView() {
 
   const handleDecodedPacket = async (pkt: LiveDecodedPacket) => {
     const time = new Date().toLocaleTimeString([], { hour12: false });
-    const { myNodeId: selfId, passphrase: key, autoRelay: relayOn, bandId: activeBand, volume: vol } = stateRef.current;
+    const { myNodeId: selfId, passphrase: key, autoRelay: relayOn, activeSpec: relaySpec, volume: vol } = stateRef.current;
     setRxProgress(null);
 
     if (!pkt.crcValid) {
@@ -218,7 +250,7 @@ export function LiveLinkView() {
               encrypted: pkt.meta.encrypted,
               payload: pkt.payload,
             });
-            const played = await playLiveAcousticPacket(channelBits, activeBand, vol);
+            const played = await playLiveAcousticPacket(channelBits, relaySpec, vol);
             setTimeout(() => {
               rxHandleRef.current?.setPaused(false);
               setRxStatus(`Relay finished forwarding #${pkt.meta.seq}. Listening again.`);
@@ -300,7 +332,7 @@ export function LiveLinkView() {
       return;
     }
     try {
-      const handle = await startLiveAcousticReceiver(bandId, (ev) => {
+      const handle = await startLiveAcousticReceiver(activeSpec, (ev) => {
         if (ev.type === 'level') {
           if (ev.rmsLevel !== undefined) setMicLevel(ev.rmsLevel);
           if (ev.f0Level !== undefined) setF0Level(ev.f0Level);
@@ -338,7 +370,7 @@ export function LiveLinkView() {
       rxHandleRef.current = handle;
       setSampleRate(handle.sampleRate);
       setListening(true);
-      setRxStatus(`Listening on ${LIVE_BANDS[bandId].shortLabel} at ${(handle.sampleRate / 1000).toFixed(1)} kHz (${LIVE_PROTOCOL_VERSION}).`);
+      setRxStatus(`Listening on ${activeSpec.shortLabel} at ${(handle.sampleRate / 1000).toFixed(1)} kHz (${LIVE_PROTOCOL_VERSION}).`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to access microphone.');
     }
@@ -349,7 +381,7 @@ export function LiveLinkView() {
     setTestingTone(true);
     try {
       rxHandleRef.current?.setPaused(true);
-      const played = await playDiagnosticTonePair(bandId, volume);
+      const played = await playDiagnosticTonePair(activeSpec, volume);
       setTimeout(() => {
         rxHandleRef.current?.setPaused(false);
         setTestingTone(false);
@@ -361,17 +393,17 @@ export function LiveLinkView() {
     }
   };
 
-  // Restart listener cleanly if band changes while active
+  // Restart listener cleanly if band or custom frequencies change while active
   useEffect(() => {
     setLastDiag(null);
     setF0Level(0);
     setF1Level(0);
     if (listening) {
       stopListening();
-      setRxStatus(`Switched band to ${LIVE_BANDS[bandId].shortLabel}. Tap "Start Listening" to resume.`);
+      setRxStatus(`Switched frequency to ${activeSpec.shortLabel}. Tap "Start Listening" to resume.`);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bandId]);
+  }, [bandId, customF0Hz, customF1Hz]);
 
   const maxTextBytes = encrypted ? LIVE_MAX_PAYLOAD_BYTES - 28 : LIVE_MAX_PAYLOAD_BYTES;
 
@@ -489,7 +521,7 @@ export function LiveLinkView() {
         payload: payloadBytes,
       });
       seenPacketsRef.current.add(`${myNodeId}:${seq}`);
-      const played = await playLiveAcousticPacket(channelBits, bandId, volume);
+      const played = await playLiveAcousticPacket(channelBits, activeSpec, volume);
 
       appendEntry({
         id: `${Date.now()}-tx`,
@@ -500,7 +532,7 @@ export function LiveLinkView() {
         ttl,
         encrypted,
         text: trimmed,
-        meta: `${played.durationSec.toFixed(1)} s · ${channelBits.length} ch bits · ${LIVE_BANDS[bandId].shortLabel}`,
+        meta: `${played.durationSec.toFixed(1)} s · ${channelBits.length} ch bits · ${activeSpec.shortLabel}`,
       });
 
       setTimeout(() => {
@@ -515,8 +547,11 @@ export function LiveLinkView() {
   };
 
   const payloadEstBytes = utf8ToBytes(message.trim()).length + (encrypted ? 28 : 0);
-  const spec = LIVE_BANDS[bandId];
+  const spec = activeSpec;
   const estDurationSec = estimateLiveDurationSec(spec, payloadEstBytes);
+  const customLowHz = Math.min(spec.f0Hz, spec.f1Hz);
+  const customHighHz = Math.max(spec.f0Hz, spec.f1Hz);
+  const customGapHz = customHighHz - customLowHz;
 
   return (
     <div className="space-y-6">
@@ -591,6 +626,98 @@ export function LiveLinkView() {
               ))}
             </select>
             <p className="text-[11px] text-slate-500 mt-1">{spec.description}</p>
+
+            {bandId === 'custom' && (
+              <div className="mt-3 p-3 rounded-md bg-slate-50 border border-slate-200 space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label htmlFor="custom-f0-num" className="font-medium text-slate-700">
+                        f0 (bit 0) Hz
+                      </label>
+                      <span className="font-mono tabular-nums text-slate-500">{formatFreqLabel(spec.f0Hz)}</span>
+                    </div>
+                    <input
+                      id="custom-f0-num"
+                      type="number"
+                      min={CUSTOM_MIN_HZ}
+                      max={CUSTOM_MAX_HZ}
+                      step={1}
+                      value={customF0Hz}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setCustomF0Hz(Math.max(CUSTOM_MIN_HZ, Math.min(CUSTOM_MAX_HZ, Math.round(val))));
+                        }
+                      }}
+                      className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs font-mono tabular-nums text-slate-900"
+                    />
+                    <input
+                      aria-label="f0 frequency slider"
+                      type="range"
+                      min={CUSTOM_MIN_HZ}
+                      max={CUSTOM_MAX_HZ}
+                      step={1}
+                      value={Math.max(CUSTOM_MIN_HZ, Math.min(CUSTOM_MAX_HZ, customF0Hz))}
+                      onChange={(e) => setCustomF0Hz(Number(e.target.value))}
+                      className="w-full"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label htmlFor="custom-f1-num" className="font-medium text-slate-700">
+                        f1 (bit 1) Hz
+                      </label>
+                      <span className="font-mono tabular-nums text-slate-500">{formatFreqLabel(spec.f1Hz)}</span>
+                    </div>
+                    <input
+                      id="custom-f1-num"
+                      type="number"
+                      min={CUSTOM_MIN_HZ}
+                      max={CUSTOM_MAX_HZ}
+                      step={1}
+                      value={customF1Hz}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setCustomF1Hz(Math.max(CUSTOM_MIN_HZ, Math.min(CUSTOM_MAX_HZ, Math.round(val))));
+                        }
+                      }}
+                      className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs font-mono tabular-nums text-slate-900"
+                    />
+                    <input
+                      aria-label="f1 frequency slider"
+                      type="range"
+                      min={CUSTOM_MIN_HZ}
+                      max={CUSTOM_MAX_HZ}
+                      step={1}
+                      value={Math.max(CUSTOM_MIN_HZ, Math.min(CUSTOM_MAX_HZ, customF1Hz))}
+                      onChange={(e) => setCustomF1Hz(Number(e.target.value))}
+                      className="w-full"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-between text-[10px] font-mono tabular-nums text-slate-500">
+                  <span>Gap: {customGapHz} Hz</span>
+                  <span>Symbol: {spec.symbolMs} ms · Chirp: {formatFreqLabel(spec.chirpStartHz)}–{formatFreqLabel(spec.chirpEndHz)}</span>
+                </div>
+                {customLowHz < 250 && (
+                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1.5">
+                    Below 250 Hz: most built-in phone speakers and mics strongly attenuate sub-bass tones. Expect very short range unless using external speakers or audio loopback.
+                  </p>
+                )}
+                {customHighHz > 18800 && (
+                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1.5">
+                    Above 18.8 kHz: many phone speakers roll off sharply near 20 kHz. Use &ldquo;Test Hardware Band&rdquo; first to check both bars jump.
+                  </p>
+                )}
+                {customGapHz < 250 && (
+                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1.5">
+                    Narrow separation (&lt;250 Hz): symbol duration increased to {spec.symbolMs} ms to reduce cross-talk between f0 and f1.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           <div>
@@ -777,8 +904,8 @@ export function LiveLinkView() {
           >
             <Volume2 className="w-3.5 h-3.5" />
             {testingTone
-              ? `Playing test tones (${(spec.f0Hz / 1000).toFixed(1)} → ${(spec.f1Hz / 1000).toFixed(1)} kHz)...`
-              : `Test Hardware Band (${(spec.f0Hz / 1000).toFixed(1)} → ${(spec.f1Hz / 1000).toFixed(1)} kHz)`}
+              ? `Playing test tones (${formatFreqLabel(spec.f0Hz)} → ${formatFreqLabel(spec.f1Hz)})...`
+              : `Test Hardware Band (${formatFreqLabel(spec.f0Hz)} → ${formatFreqLabel(spec.f1Hz)})`}
           </button>
         </section>
 
@@ -810,7 +937,7 @@ export function LiveLinkView() {
             <div className="grid grid-cols-2 gap-3 pt-1">
               <div className="space-y-1">
                 <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-600">
-                  <span>f0 ({(spec.f0Hz / 1000).toFixed(1)} kHz)</span>
+                  <span>f0 ({formatFreqLabel(spec.f0Hz)})</span>
                   <span>{Math.round(f0Level * 100)}%</span>
                 </div>
                 <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
@@ -822,7 +949,7 @@ export function LiveLinkView() {
               </div>
               <div className="space-y-1">
                 <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-600">
-                  <span>f1 ({(spec.f1Hz / 1000).toFixed(1)} kHz)</span>
+                  <span>f1 ({formatFreqLabel(spec.f1Hz)})</span>
                   <span>{Math.round(f1Level * 100)}%</span>
                 </div>
                 <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
