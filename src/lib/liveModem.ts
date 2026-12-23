@@ -47,7 +47,7 @@ export const LIVE_BANDS: Record<LiveBandId, LiveBandSpec> = {
     calToneMs: 65,
     f0Hz: 2000,
     f1Hz: 2900,
-    symbolMs: 38,
+    symbolMs: 32,
     description: 'Strongest range on every phone speaker and mic (best for first two-phone test).',
   },
   low_ultra: {
@@ -61,7 +61,7 @@ export const LIVE_BANDS: Record<LiveBandId, LiveBandSpec> = {
     calToneMs: 70,
     f0Hz: 16500,
     f1Hz: 17300,
-    symbolMs: 48,
+    symbolMs: 40,
     description: 'Flatter response on most Android/iPhone speakers; mostly inaudible.',
   },
   near_ultra: {
@@ -75,11 +75,12 @@ export const LIVE_BANDS: Record<LiveBandId, LiveBandSpec> = {
     calToneMs: 75,
     f0Hz: 17800,
     f1Hz: 18600,
-    symbolMs: 52,
+    symbolMs: 44,
     description: 'Stays below the steep 19 kHz+ speaker cliff while remaining inaudible to most adults.',
   },
 };
 
+export const LIVE_PROTOCOL_VERSION = 'v3-dll';
 export const LIVE_HEADER_BYTES = 7; // [SYNC, SRC, DST, SEQ, TTL, FLAGS, LEN]
 export const LIVE_MAX_PAYLOAD_BYTES = 96;
 export const LIVE_HEADER_CHANNEL_BITS = Math.ceil((LIVE_HEADER_BYTES * 8) / 4) * 7; // 98 bits
@@ -101,6 +102,8 @@ export interface LiveDecodedPacket {
   fecCorrectedBits: number;
   peakCorr: number;
   tiltDb: number;
+  snr0Db: number;
+  snr1Db: number;
   receivedAtMs: number;
 }
 
@@ -300,8 +303,12 @@ function robustCalPower(
 export interface LiveReceiverEvent {
   type: 'level' | 'sync_locked' | 'calibrated' | 'header_progress' | 'header_rejected' | 'packet';
   rmsLevel?: number;
+  f0Level?: number;
+  f1Level?: number;
   corrScore?: number;
   tiltDb?: number;
+  snr0Db?: number;
+  snr1Db?: number;
   progress?: number;
   reason?: string;
   packet?: LiveDecodedPacket;
@@ -336,6 +343,8 @@ export class LiveAcousticReceiver {
   private cal0Power = 1;
   private cal1Power = 1;
   private tiltDb = 0;
+  private snr0Db = 0;
+  private snr1Db = 0;
 
   private expectedHeader: LivePacketMeta | null = null;
   private expectedTotalBits = LIVE_HEADER_CHANNEL_BITS;
@@ -350,7 +359,7 @@ export class LiveAcousticReceiver {
     sampleRate: number,
     spec: LiveBandSpec,
     onEvent: (ev: LiveReceiverEvent) => void,
-    corrThreshold = 0.22
+    corrThreshold = 0.3
   ) {
     this.sampleRate = sampleRate;
     this.spec = spec;
@@ -401,6 +410,8 @@ export class LiveAcousticReceiver {
     this.cal0Power = 1;
     this.cal1Power = 1;
     this.tiltDb = 0;
+    this.snr0Db = 0;
+    this.snr1Db = 0;
     this.cooldownSamples = 0;
     this.hpZ1 = 0;
     this.hpZ2 = 0;
@@ -443,9 +454,35 @@ export class LiveAcousticReceiver {
     const raw0 = robustTonePower(this.buf, startIdx, this.symSamples, this.spec.f0Hz, this.sampleRate);
     const raw1 = robustTonePower(this.buf, startIdx, this.symSamples, this.spec.f1Hz, this.sampleRate);
     // Normalize each frequency by its measured calibration tone power to cancel speaker roll-off tilt
-    const n0 = raw0 / Math.max(1e-7, this.cal0Power);
-    const n1 = raw1 / Math.max(1e-7, this.cal1Power);
+    const n0 = raw0 / Math.max(1e-9, this.cal0Power);
+    const n1 = raw1 / Math.max(1e-9, this.cal1Power);
     return n1 >= n0 ? 1 : 0;
+  }
+
+  /**
+   * Closed-loop Early-Late symbol timing tracker (DLL):
+   * On clean transitions (prev !== curr && next === curr), compares early vs late energy at f_curr
+   * and nudges bodyStartOffset to stay locked onto symbol centers across long 20–30 s packets
+   * even when sender and receiver sample clocks drift by ±0.5% or jitter slightly.
+   */
+  private trackSymbolTiming(currStart: number, prevBit: number, currBit: number, nextBit: number): void {
+    if (prevBit === currBit || nextBit !== currBit) return;
+    const shift = Math.max(8, Math.round(this.symSamples * 0.16));
+    if (currStart - shift < 0 || currStart + this.symSamples + shift > this.buf.length) return;
+
+    const targetHz = currBit === 1 ? this.spec.f1Hz : this.spec.f0Hz;
+    const earlyPow = robustTonePower(this.buf, currStart - shift, this.symSamples, targetHz, this.sampleRate);
+    const latePow = robustTonePower(this.buf, currStart + shift, this.symSamples, targetHz, this.sampleRate);
+    const total = earlyPow + latePow;
+    if (total <= 1e-10) return;
+
+    const err = (latePow - earlyPow) / total; // >0 means true symbol starts later than our window
+    if (Math.abs(err) > 0.06) {
+      const nudge = Math.round(err * this.symSamples * 0.12);
+      const maxStep = Math.max(4, Math.round(this.symSamples * 0.08));
+      const clamped = Math.max(-maxStep, Math.min(maxStep, nudge));
+      this.bodyStartOffset = Math.max(0, this.bodyStartOffset + clamped);
+    }
   }
 
   public pushSamples(rawChunk: Float32Array): void {
@@ -454,7 +491,12 @@ export class LiveAcousticReceiver {
     let sq = 0;
     for (let i = 0; i < chunk.length; i++) sq += chunk[i] * chunk[i];
     const rms = Math.sqrt(sq / Math.max(1, chunk.length));
-    this.onEvent({ type: 'level', rmsLevel: Math.min(1, rms * 6) });
+    // Fast per-chunk Goertzel energy at f0 and f1 so users can visually confirm both carriers arrive
+    const f0Pow = exactGoertzelPower(chunk, 0, chunk.length, this.spec.f0Hz, this.sampleRate, 0.08);
+    const f1Pow = exactGoertzelPower(chunk, 0, chunk.length, this.spec.f1Hz, this.sampleRate, 0.08);
+    const f0Level = Math.min(1, Math.sqrt(f0Pow) * 18);
+    const f1Level = Math.min(1, Math.sqrt(f1Pow) * 18);
+    this.onEvent({ type: 'level', rmsLevel: Math.min(1, rms * 6), f0Level, f1Level });
 
     const merged = new Float32Array(this.buf.length + chunk.length);
     merged.set(this.buf, 0);
@@ -529,22 +571,50 @@ export class LiveAcousticReceiver {
         this.spec.f1Hz,
         this.sampleRate
       );
+      // Estimate in-band noise floor at midpoint frequency (zero extra airtime)
+      const midHz = 0.5 * (this.spec.f0Hz + this.spec.f1Hz);
+      const n0 = exactGoertzelPower(this.buf, this.calStartOffset, this.calSamples, midHz, this.sampleRate);
+      const n1 = exactGoertzelPower(
+        this.buf,
+        this.calStartOffset + this.calSamples,
+        this.calSamples,
+        midHz,
+        this.sampleRate
+      );
+      const noiseFloor = Math.max(1e-9, 0.5 * (n0 + n1));
+      this.snr0Db = Math.max(-20, Math.min(60, 10 * Math.log10(Math.max(1e-9, p0) / noiseFloor)));
+      this.snr1Db = Math.max(-20, Math.min(60, 10 * Math.log10(Math.max(1e-9, p1) / noiseFloor)));
 
-      // Clamp equalization ratio to [-18 dB, +18 dB] so pure noise never explodes weights
-      const safeP0 = Math.max(1e-7, p0);
-      const ratio = Math.max(0.015, Math.min(64, p1 / safeP0));
+      // Report true unclamped tilt (up to ±40 dB) so hardware cliffs are obvious in diagnostics,
+      // while clamping decoder equalization boost to [-18 dB, +18 dB] so pure noise never explodes.
+      const safeP0 = Math.max(1e-9, p0);
+      const rawRatio = Math.max(0.0001, Math.min(10000, p1 / safeP0));
+      const clampedRatio = Math.max(0.015, Math.min(64, rawRatio));
       this.cal0Power = safeP0;
-      this.cal1Power = safeP0 * ratio;
-      this.tiltDb = 10 * Math.log10(ratio);
+      this.cal1Power = safeP0 * clampedRatio;
+      this.tiltDb = 10 * Math.log10(rawRatio);
       this.state = 'rx_header';
-      this.onEvent({ type: 'calibrated', tiltDb: this.tiltDb });
+      this.onEvent({
+        type: 'calibrated',
+        corrScore: this.peakCorr,
+        tiltDb: this.tiltDb,
+        snr0Db: this.snr0Db,
+        snr1Db: this.snr1Db,
+      });
     }
 
     while (this.state === 'rx_header' || this.state === 'rx_body') {
       const nextBitStart = this.bodyStartOffset + this.capturedBits.length * this.symSamples;
-      if (this.buf.length < nextBitStart + this.symSamples) break;
+      const shiftPad = Math.max(8, Math.round(this.symSamples * 0.18));
+      // Keep 1-symbol + shift lookahead so the Early-Late DLL can track clock drift on transitions
+      if (this.buf.length < nextBitStart + this.symSamples * 2 + shiftPad) break;
 
       const bit = this.demodSingleBit(nextBitStart);
+      if (this.capturedBits.length >= 1) {
+        const prevBit = this.capturedBits[this.capturedBits.length - 1];
+        const nextBit = this.demodSingleBit(nextBitStart + this.symSamples);
+        this.trackSymbolTiming(nextBitStart, prevBit, bit, nextBit);
+      }
       this.capturedBits.push(bit);
 
       if (this.state === 'rx_header') {
@@ -558,11 +628,22 @@ export class LiveAcousticReceiver {
           const syncOk = hdrBytes.length >= LIVE_HEADER_BYTES && hdrBytes[0] === PACKET_SYNC;
           const payloadLen = hdrBytes[6] ?? 0;
           if (!syncOk || payloadLen < 1 || payloadLen > LIVE_MAX_PAYLOAD_BYTES) {
+            const diag = `corr ${this.peakCorr.toFixed(2)} · f0 ${this.snr0Db.toFixed(0)} dB / f1 ${this.snr1Db.toFixed(0)} dB · tilt ${this.tiltDb.toFixed(1)} dB`;
+            let hint = '';
+            if (this.snr1Db < 5 && this.snr0Db >= 8) {
+              hint = ' — f1 blocked/too weak; switch to Audible (2.0–2.9 kHz) or Lower Ultrasonic';
+            } else if (this.peakCorr < 0.45) {
+              hint = ' — weak/noise trigger or mismatched band/version';
+            }
             this.onEvent({
               type: 'header_rejected',
+              corrScore: this.peakCorr,
+              tiltDb: this.tiltDb,
+              snr0Db: this.snr0Db,
+              snr1Db: this.snr1Db,
               reason: syncOk
-                ? `Invalid length (${payloadLen} B · tilt ${this.tiltDb.toFixed(1)} dB)`
-                : `Sync mismatch (0x${(hdrBytes[0] ?? 0).toString(16).toUpperCase()} · tilt ${this.tiltDb.toFixed(1)} dB)`,
+                ? `Invalid length ${payloadLen} B (${diag})${hint}`
+                : `Sync mismatch 0x${(hdrBytes[0] ?? 0).toString(16).toUpperCase().padStart(2, '0')} (${diag})${hint}`,
             });
             this.state = 'idle';
             this.buf = this.buf.slice(Math.min(this.buf.length, this.bodyStartOffset + this.symSamples));
@@ -604,6 +685,8 @@ export class LiveAcousticReceiver {
             fecCorrectedBits: correctedCount,
             peakCorr: this.peakCorr,
             tiltDb: this.tiltDb,
+            snr0Db: this.snr0Db,
+            snr1Db: this.snr1Db,
             receivedAtMs: Date.now(),
           };
           this.onEvent({ type: 'packet', packet });

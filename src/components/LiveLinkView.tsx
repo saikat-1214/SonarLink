@@ -5,10 +5,16 @@ import {
   estimateLiveDurationSec,
   LIVE_BANDS,
   LIVE_MAX_PAYLOAD_BYTES,
+  LIVE_PROTOCOL_VERSION,
   type LiveBandId,
   type LiveDecodedPacket,
 } from '../lib/liveModem';
-import { playLiveAcousticPacket, startLiveAcousticReceiver, type LiveRxHandle } from '../lib/audioEngine';
+import {
+  playDiagnosticTonePair,
+  playLiveAcousticPacket,
+  startLiveAcousticReceiver,
+  type LiveRxHandle,
+} from '../lib/audioEngine';
 import { decryptAesGcm, encryptAesGcm } from '../lib/crypto';
 import { bytesToHex, bytesToUtf8, utf8ToBytes } from '../lib/protocol';
 import { PWAInstallControl } from './PWAInstallBanner';
@@ -47,9 +53,17 @@ export function LiveLinkView() {
 
   const [listening, setListening] = useState(false);
   const [sending, setSending] = useState(false);
+  const [testingTone, setTestingTone] = useState(false);
   const [sampleRate, setSampleRate] = useState(48000);
   const [micLevel, setMicLevel] = useState(0);
-  const [lastTiltDb, setLastTiltDb] = useState<number | null>(null);
+  const [f0Level, setF0Level] = useState(0);
+  const [f1Level, setF1Level] = useState(0);
+  const [lastDiag, setLastDiag] = useState<{
+    corr: number;
+    snr0Db: number;
+    snr1Db: number;
+    tiltDb: number;
+  } | null>(null);
   const [rxProgress, setRxProgress] = useState<number | null>(null);
   const [rxStatus, setRxStatus] = useState('Tap "Start Listening" on the receiving phone before sending.');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -81,9 +95,14 @@ export function LiveLinkView() {
 
     if (!pkt.crcValid) {
       const hexPreview = bytesToHex(pkt.rawFrameBytes.slice(0, 10));
-      setLastTiltDb(pkt.tiltDb);
+      setLastDiag({
+        corr: pkt.peakCorr,
+        snr0Db: pkt.snr0Db,
+        snr1Db: pkt.snr1Db,
+        tiltDb: pkt.tiltDb,
+      });
       setRxStatus(
-        `Packet rejected (CRC-16 mismatch · corr ${pkt.peakCorr.toFixed(2)} · tilt ${pkt.tiltDb.toFixed(1)} dB). Try Lower Ultrasonic or Audible, move closer, and confirm both devices reloaded.`
+        `Packet rejected (CRC-16 mismatch · corr ${pkt.peakCorr.toFixed(2)} · f0 ${pkt.snr0Db.toFixed(0)} / f1 ${pkt.snr1Db.toFixed(0)} dB · tilt ${pkt.tiltDb.toFixed(1)} dB). Try Lower Ultrasonic or Audible and confirm both devices show ${LIVE_PROTOCOL_VERSION}.`
       );
       appendEntry({
         id: `${Date.now()}-bad`,
@@ -94,7 +113,7 @@ export function LiveLinkView() {
         ttl: pkt.meta.ttl,
         encrypted: pkt.meta.encrypted,
         text: `Corrupted acoustic frame dropped (CRC-16 failed · hdr ${hexPreview})`,
-        meta: `Corr ${pkt.peakCorr.toFixed(2)} · Tilt ${pkt.tiltDb.toFixed(1)} dB · Hamming fixed ${pkt.fecCorrectedBits} bits`,
+        meta: `Corr ${pkt.peakCorr.toFixed(2)} · f0 ${pkt.snr0Db.toFixed(0)} / f1 ${pkt.snr1Db.toFixed(0)} dB · Tilt ${pkt.tiltDb.toFixed(1)} dB · Hamming fixed ${pkt.fecCorrectedBits} bits`,
       });
       return;
     }
@@ -175,9 +194,14 @@ export function LiveLinkView() {
       finalText = bytesToUtf8(pkt.payload);
     }
 
-    setLastTiltDb(pkt.tiltDb);
+    setLastDiag({
+      corr: pkt.peakCorr,
+      snr0Db: pkt.snr0Db,
+      snr1Db: pkt.snr1Db,
+      tiltDb: pkt.tiltDb,
+    });
     setRxStatus(
-      `Decoded verified message from ${nodeLabel(pkt.meta.srcId)} (corr ${pkt.peakCorr.toFixed(2)} · tilt ${pkt.tiltDb.toFixed(1)} dB).`
+      `Decoded verified message from ${nodeLabel(pkt.meta.srcId)} (corr ${pkt.peakCorr.toFixed(2)} · f0 ${pkt.snr0Db.toFixed(0)} / f1 ${pkt.snr1Db.toFixed(0)} dB · tilt ${pkt.tiltDb.toFixed(1)} dB).`
     );
     appendEntry({
       id: `${Date.now()}-rx`,
@@ -197,7 +221,9 @@ export function LiveLinkView() {
     rxHandleRef.current = null;
     setListening(false);
     setMicLevel(0);
-    setLastTiltDb(null);
+    setF0Level(0);
+    setF1Level(0);
+    setLastDiag(null);
     setRxProgress(null);
     setRxStatus('Microphone listener stopped.');
   };
@@ -210,18 +236,35 @@ export function LiveLinkView() {
     }
     try {
       const handle = await startLiveAcousticReceiver(bandId, (ev) => {
-        if (ev.type === 'level' && ev.rmsLevel !== undefined) {
-          setMicLevel(ev.rmsLevel);
+        if (ev.type === 'level') {
+          if (ev.rmsLevel !== undefined) setMicLevel(ev.rmsLevel);
+          if (ev.f0Level !== undefined) setF0Level(ev.f0Level);
+          if (ev.f1Level !== undefined) setF1Level(ev.f1Level);
         } else if (ev.type === 'sync_locked') {
           setRxProgress(0.05);
           setRxStatus(`Chirp preamble detected (score ${(ev.corrScore ?? 0).toFixed(2)}). Measuring speaker tilt...`);
         } else if (ev.type === 'calibrated' && ev.tiltDb !== undefined) {
-          setLastTiltDb(ev.tiltDb);
-          setRxStatus(`Equalized speaker roll-off (f1/f0 tilt ${ev.tiltDb >= 0 ? '+' : ''}${ev.tiltDb.toFixed(1)} dB). Decoding header...`);
+          setLastDiag({
+            corr: ev.corrScore ?? 0,
+            snr0Db: ev.snr0Db ?? 0,
+            snr1Db: ev.snr1Db ?? 0,
+            tiltDb: ev.tiltDb,
+          });
+          setRxStatus(
+            `Equalized speaker roll-off (f0 ${(ev.snr0Db ?? 0).toFixed(0)} / f1 ${(ev.snr1Db ?? 0).toFixed(0)} dB · tilt ${ev.tiltDb >= 0 ? '+' : ''}${ev.tiltDb.toFixed(1)} dB). Decoding header...`
+          );
         } else if (ev.type === 'header_progress') {
           setRxProgress(ev.progress ?? 0);
         } else if (ev.type === 'header_rejected') {
           setRxProgress(null);
+          if (ev.tiltDb !== undefined) {
+            setLastDiag({
+              corr: ev.corrScore ?? 0,
+              snr0Db: ev.snr0Db ?? 0,
+              snr1Db: ev.snr1Db ?? 0,
+              tiltDb: ev.tiltDb,
+            });
+          }
           setRxStatus(`Frame ignored: ${ev.reason}`);
         } else if (ev.type === 'packet' && ev.packet) {
           void handleDecodedPacket(ev.packet);
@@ -230,15 +273,34 @@ export function LiveLinkView() {
       rxHandleRef.current = handle;
       setSampleRate(handle.sampleRate);
       setListening(true);
-      setRxStatus(`Listening on ${LIVE_BANDS[bandId].shortLabel} at ${(handle.sampleRate / 1000).toFixed(1)} kHz (unprocessed mic).`);
+      setRxStatus(`Listening on ${LIVE_BANDS[bandId].shortLabel} at ${(handle.sampleRate / 1000).toFixed(1)} kHz (${LIVE_PROTOCOL_VERSION}).`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to access microphone.');
     }
   };
 
+  const handleTestTone = async () => {
+    setErrorMsg(null);
+    setTestingTone(true);
+    try {
+      rxHandleRef.current?.setPaused(true);
+      const played = await playDiagnosticTonePair(bandId, volume);
+      setTimeout(() => {
+        rxHandleRef.current?.setPaused(false);
+        setTestingTone(false);
+      }, Math.ceil(played.durationSec * 1000) + 160);
+    } catch (err) {
+      rxHandleRef.current?.setPaused(false);
+      setTestingTone(false);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to play test tone.');
+    }
+  };
+
   // Restart listener cleanly if band changes while active
   useEffect(() => {
-    setLastTiltDb(null);
+    setLastDiag(null);
+    setF0Level(0);
+    setF1Level(0);
     if (listening) {
       stopListening();
       setRxStatus(`Switched band to ${LIVE_BANDS[bandId].shortLabel}. Tap "Start Listening" to resume.`);
@@ -504,6 +566,17 @@ export function LiveLinkView() {
               {listening ? 'Stop Listening' : 'Start Listening'}
             </button>
           </div>
+          <button
+            type="button"
+            disabled={testingTone || sending}
+            onClick={() => void handleTestTone()}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 transition-colors"
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            {testingTone
+              ? `Playing test tones (${(spec.f0Hz / 1000).toFixed(1)} → ${(spec.f1Hz / 1000).toFixed(1)} kHz)...`
+              : `Test Hardware Band (${(spec.f0Hz / 1000).toFixed(1)} → ${(spec.f1Hz / 1000).toFixed(1)} kHz)`}
+          </button>
         </section>
 
         {/* Right: Live Receiver Status & Transcript */}
@@ -513,8 +586,8 @@ export function LiveLinkView() {
               <h3 className="text-sm font-semibold text-slate-900">Acoustic Receiver Status</h3>
               <span className="font-mono tabular-nums text-xs text-slate-500">
                 {listening
-                  ? `Active · ${(sampleRate / 1000).toFixed(1)} kHz raw PCM${lastTiltDb !== null ? ` · tilt ${lastTiltDb >= 0 ? '+' : ''}${lastTiltDb.toFixed(1)} dB` : ''}`
-                  : 'Idle'}
+                  ? `Active · ${(sampleRate / 1000).toFixed(1)} kHz · ${LIVE_PROTOCOL_VERSION}`
+                  : `Idle · ${LIVE_PROTOCOL_VERSION}`}
               </span>
             </div>
 
@@ -530,6 +603,54 @@ export function LiveLinkView() {
                 />
               </div>
             </div>
+
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-600">
+                  <span>f0 ({(spec.f0Hz / 1000).toFixed(1)} kHz)</span>
+                  <span>{Math.round(f0Level * 100)}%</span>
+                </div>
+                <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                  <div
+                    className="h-full bg-slate-700 transition-all duration-75"
+                    style={{ width: `${Math.round(f0Level * 100)}%` }}
+                  />
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-600">
+                  <span>f1 ({(spec.f1Hz / 1000).toFixed(1)} kHz)</span>
+                  <span>{Math.round(f1Level * 100)}%</span>
+                </div>
+                <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                  <div
+                    className="h-full bg-emerald-600 transition-all duration-75"
+                    style={{ width: `${Math.round(f1Level * 100)}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {lastDiag && (
+              <div className="grid grid-cols-4 gap-2 pt-1 text-[11px] font-mono tabular-nums text-slate-700">
+                <div className="bg-slate-50 border border-slate-200 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-500">Chirp Corr</div>
+                  <div className="font-semibold">{lastDiag.corr.toFixed(2)}</div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-500">f0 SNR</div>
+                  <div className="font-semibold">{lastDiag.snr0Db.toFixed(0)} dB</div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-500">f1 SNR</div>
+                  <div className="font-semibold">{lastDiag.snr1Db.toFixed(0)} dB</div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-500">f1/f0 Tilt</div>
+                  <div className="font-semibold">{lastDiag.tiltDb >= 0 ? '+' : ''}{lastDiag.tiltDb.toFixed(1)} dB</div>
+                </div>
+              </div>
+            )}
 
             {rxProgress !== null && (
               <div className="space-y-1.5">

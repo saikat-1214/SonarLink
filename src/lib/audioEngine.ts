@@ -164,6 +164,47 @@ export async function playLiveAcousticPacket(
   return { durationSec: pcm.length / sr, sampleRate: sr };
 }
 
+/**
+ * Plays a short f0 -> gap -> f1 carrier check pair so users can verify both frequencies
+ * reach the receiving phone's microphone via the live dual-carrier bars.
+ */
+export async function playDiagnosticTonePair(
+  bandId: LiveBandId,
+  volume = 0.85
+): Promise<{ durationSec: number; sampleRate: number }> {
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') {
+    await ctx.resume();
+  }
+  const sr = ctx.sampleRate;
+  const spec = LIVE_BANDS[bandId];
+  const toneSamples = Math.round(sr * 0.7);
+  const gapSamples = Math.round(sr * 0.2);
+  const total = toneSamples * 2 + gapSamples;
+  const pcm = new Float32Array(total);
+  const gain = Math.max(0.05, Math.min(1, volume)) * 0.9;
+  const ramp = Math.round(sr * 0.03);
+
+  const writeTone = (offset: number, hz: number) => {
+    for (let i = 0; i < toneSamples; i++) {
+      let env = 1;
+      if (i < ramp) env = 0.5 * (1 - Math.cos((Math.PI * i) / ramp));
+      else if (i >= toneSamples - ramp) env = 0.5 * (1 - Math.cos((Math.PI * (toneSamples - 1 - i)) / ramp));
+      pcm[offset + i] = Math.sin((2 * Math.PI * hz * i) / sr) * env * gain;
+    }
+  };
+  writeTone(0, spec.f0Hz);
+  writeTone(toneSamples + gapSamples, spec.f1Hz);
+
+  const buffer = ctx.createBuffer(1, total, sr);
+  buffer.getChannelData(0).set(pcm);
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(ctx.destination);
+  src.start();
+  return { durationSec: total / sr, sampleRate: sr };
+}
+
 export interface LiveRxHandle {
   sampleRate: number;
   setPaused: (paused: boolean) => void;
@@ -195,7 +236,7 @@ export async function startLiveAcousticReceiver(
   }
 
   const sr = ctx.sampleRate;
-  const receiver = new LiveAcousticReceiver(sr, LIVE_BANDS[bandId], onEvent, 0.22);
+  const receiver = new LiveAcousticReceiver(sr, LIVE_BANDS[bandId], onEvent, 0.3);
   const source = ctx.createMediaStreamSource(stream);
   // ScriptProcessorNode works reliably across Android Chrome, Desktop Chrome, and iOS Safari
   const processor = ctx.createScriptProcessor(4096, 1, 1);

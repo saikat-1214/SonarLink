@@ -199,3 +199,42 @@ test('LiveAcousticReceiver rejects corrupted frame instead of silently accepting
   assert.ok(received !== null);
   assert.equal((received as LiveDecodedPacket).crcValid, false);
 });
+
+test('LiveAcousticReceiver tracks ±0.35% sample clock drift across a 40-byte encrypted packet', () => {
+  const spec = LIVE_BANDS.audible;
+  const sr = 48000;
+  const payload = new Uint8Array(40);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 53 + 19) & 0xff;
+  const { channelBits } = encodeLiveFrame({
+    srcId: 4,
+    dstId: 1,
+    seq: 16,
+    ttl: 5,
+    encrypted: true,
+    payload,
+  });
+  const tx = synthesizeLiveAudio(channelBits, sr, spec, 0.85);
+
+  for (const ratio of [1.0035, 0.9965]) {
+    const len = Math.floor(tx.length / ratio);
+    const padStart = Math.floor(sr * 0.12);
+    const padEnd = Math.floor(sr * 0.4);
+    const air = new Float32Array(padStart + len + padEnd);
+    for (let i = 0; i < len; i++) {
+      air[padStart + i] = tx[Math.min(tx.length - 1, Math.floor(i * ratio))] * 0.4;
+    }
+
+    let received: LiveDecodedPacket | null = null;
+    const rx = new LiveAcousticReceiver(sr, spec, (ev) => {
+      if (ev.type === 'packet' && ev.packet) received = ev.packet;
+    });
+    feedInChunks(rx, air, 4096);
+
+    assert.ok(received !== null, `Expected packet under drift ratio ${ratio}`);
+    const pkt = received as LiveDecodedPacket;
+    assert.equal(pkt.crcValid, true, `Expected valid CRC under drift ratio ${ratio} (fixed=${pkt.fecCorrectedBits})`);
+    assert.equal(pkt.meta.encrypted, true);
+    assert.equal(pkt.meta.payloadLength, 40);
+    assert.deepEqual(pkt.payload, payload);
+  }
+});
