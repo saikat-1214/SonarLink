@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { Lock, Mic, MicOff, Repeat, Send, ShieldCheck, Trash2, Volume2 } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { Lock, Mic, MicOff, Repeat, Send, ShieldCheck, Square, Trash2, Upload, Volume2 } from 'lucide-react';
 import {
   encodeLiveFrame,
   estimateLiveDurationSec,
@@ -17,6 +17,16 @@ import {
 } from '../lib/audioEngine';
 import { decryptAesGcm, encryptAesGcm } from '../lib/crypto';
 import { bytesToHex, bytesToUtf8, utf8ToBytes } from '../lib/protocol';
+import {
+  fitTextToAcousticBytes,
+  isMicDictationSupported,
+  isTtsSupported,
+  speakText,
+  startMicDictation,
+  stopSpeaking,
+  transcribeAudioFile,
+  type DictationHandle,
+} from '../lib/speech';
 import { PWAInstallControl } from './PWAInstallBanner';
 
 interface LiveMessageEntry {
@@ -38,6 +48,8 @@ const NODE_OPTIONS = [
   { id: 4, name: 'Phone D' },
 ];
 
+const AUTO_SPEAK_KEY = 'sonarlink_autospeak_v1';
+
 const nodeLabel = (id: number) => NODE_OPTIONS.find((n) => n.id === id)?.name ?? `Node ${id}`;
 
 export function LiveLinkView() {
@@ -48,8 +60,22 @@ export function LiveLinkView() {
   const [encrypted, setEncrypted] = useState(false);
   const [passphrase, setPassphrase] = useState('sonar-key-2026');
   const [autoRelay, setAutoRelay] = useState(true);
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(AUTO_SPEAK_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [ttl, setTtl] = useState(3);
   const [volume, setVolume] = useState(0.85);
+
+  const [dictating, setDictating] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [transcribeStatus, setTranscribeStatus] = useState<string | null>(null);
+  const [transcribePercent, setTranscribePercent] = useState<number | null>(null);
+  const [speechNotice, setSpeechNotice] = useState<string | null>(null);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
 
   const [listening, setListening] = useState(false);
   const [sending, setSending] = useState(false);
@@ -71,18 +97,53 @@ export function LiveLinkView() {
   const [history, setHistory] = useState<LiveMessageEntry[]>([]);
 
   const rxHandleRef = useRef<LiveRxHandle | null>(null);
+  const dictationRef = useRef<DictationHandle | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const seenPacketsRef = useRef<Set<string>>(new Set());
-  const stateRef = useRef({ myNodeId, passphrase, autoRelay, bandId, volume });
+  const stateRef = useRef({ myNodeId, passphrase, autoRelay, autoSpeak, bandId, volume });
 
   useEffect(() => {
-    stateRef.current = { myNodeId, passphrase, autoRelay, bandId, volume };
-  }, [myNodeId, passphrase, autoRelay, bandId, volume]);
+    stateRef.current = { myNodeId, passphrase, autoRelay, autoSpeak, bandId, volume };
+  }, [myNodeId, passphrase, autoRelay, autoSpeak, bandId, volume]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(AUTO_SPEAK_KEY, String(autoSpeak));
+    } catch {
+      // ignore storage errors
+    }
+  }, [autoSpeak]);
 
   useEffect(() => {
     return () => {
+      dictationRef.current?.stop();
+      stopSpeaking();
       rxHandleRef.current?.stop();
     };
   }, []);
+
+  const speakReceivedMessage = async (entryId: string, text: string) => {
+    if (!isTtsSupported()) {
+      setErrorMsg('Text-to-Speech is not available in this browser.');
+      return;
+    }
+    if (speakingId === entryId) {
+      stopSpeaking();
+      setSpeakingId(null);
+      rxHandleRef.current?.setPaused(false);
+      return;
+    }
+    setSpeakingId(entryId);
+    rxHandleRef.current?.setPaused(true);
+    try {
+      await speakText(text);
+    } finally {
+      setSpeakingId((cur) => (cur === entryId ? null : cur));
+      window.setTimeout(() => {
+        rxHandleRef.current?.setPaused(false);
+      }, 250);
+    }
+  };
 
   const appendEntry = (entry: LiveMessageEntry) => {
     setHistory((prev) => [entry, ...prev].slice(0, 40));
@@ -203,8 +264,9 @@ export function LiveLinkView() {
     setRxStatus(
       `Decoded verified message from ${nodeLabel(pkt.meta.srcId)} (corr ${pkt.peakCorr.toFixed(2)} · f0 ${pkt.snr0Db.toFixed(0)} / f1 ${pkt.snr1Db.toFixed(0)} dB · tilt ${pkt.tiltDb.toFixed(1)} dB).`
     );
+    const rxEntryId = `${Date.now()}-rx`;
     appendEntry({
-      id: `${Date.now()}-rx`,
+      id: rxEntryId,
       direction: 'received',
       time,
       fromNode: nodeLabel(pkt.meta.srcId),
@@ -214,6 +276,9 @@ export function LiveLinkView() {
       text: finalText,
       meta: `CRC-16 Pass · Hamming fixed ${pkt.fecCorrectedBits} · Corr ${pkt.peakCorr.toFixed(2)} · Tilt ${pkt.tiltDb.toFixed(1)} dB`,
     });
+    if (stateRef.current.autoSpeak && finalText.trim()) {
+      void speakReceivedMessage(rxEntryId, finalText);
+    }
   };
 
   const stopListening = () => {
@@ -307,6 +372,81 @@ export function LiveLinkView() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bandId]);
+
+  const maxTextBytes = encrypted ? LIVE_MAX_PAYLOAD_BYTES - 28 : LIVE_MAX_PAYLOAD_BYTES;
+
+  const applyTranscribedText = (rawText: string, sourceLabel: string) => {
+    const fitted = fitTextToAcousticBytes(rawText, maxTextBytes);
+    setMessage(fitted.text);
+    if (fitted.truncated) {
+      setSpeechNotice(
+        `${sourceLabel} trimmed to ${fitted.byteLength} B to fit one acoustic burst${encrypted ? ' (AES-GCM uses 28 B overhead)' : ''}. Edit before sending.`
+      );
+    } else {
+      setSpeechNotice(`${sourceLabel} ready (${fitted.byteLength} B). Review and tap Send Over Sound.`);
+    }
+  };
+
+  const handleToggleDictate = () => {
+    setErrorMsg(null);
+    setSpeechNotice(null);
+    if (dictating) {
+      dictationRef.current?.stop();
+      setDictating(false);
+      rxHandleRef.current?.setPaused(false);
+      return;
+    }
+    if (!isMicDictationSupported()) {
+      setErrorMsg('Live mic dictation is not supported in this browser. Try Chrome/Edge or upload an MP3/WAV.');
+      return;
+    }
+    // Pause acoustic receiver briefly so both features don't fight over the phone mic
+    rxHandleRef.current?.setPaused(true);
+    setDictating(true);
+    setSpeechNotice('Listening for speech… speak a short message.');
+    dictationRef.current = startMicDictation({
+      onTranscript: (text, isFinal) => {
+        if (!text) return;
+        if (isFinal) {
+          applyTranscribedText(text, 'Voice transcript');
+        } else {
+          setMessage(fitTextToAcousticBytes(text, maxTextBytes).text);
+        }
+      },
+      onError: (msg) => {
+        setErrorMsg(msg);
+      },
+      onEnd: () => {
+        dictationRef.current = null;
+        setDictating(false);
+        rxHandleRef.current?.setPaused(false);
+      },
+    });
+  };
+
+  const handleAudioFileSelected = async (ev: ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file) return;
+    setErrorMsg(null);
+    setSpeechNotice(null);
+    setTranscribing(true);
+    setTranscribePercent(null);
+    setTranscribeStatus(`Preparing ${file.name}...`);
+    try {
+      const { text } = await transcribeAudioFile(file, (prog) => {
+        setTranscribeStatus(prog.label);
+        setTranscribePercent(prog.percent ?? null);
+      });
+      applyTranscribedText(text, `Transcript from ${file.name}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to transcribe audio file.');
+    } finally {
+      setTranscribing(false);
+      setTranscribeStatus(null);
+      setTranscribePercent(null);
+    }
+  };
 
   const handleSend = async () => {
     setErrorMsg(null);
@@ -454,22 +594,77 @@ export function LiveLinkView() {
           </div>
 
           <div>
-            <label htmlFor="live-message" className="block text-xs font-medium text-slate-700 mb-1">
-              Message to transmit over air
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+              <label htmlFor="live-message" className="block text-xs font-medium text-slate-700">
+                Message to transmit over air
+              </label>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={sending || transcribing}
+                  onClick={handleToggleDictate}
+                  className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                    dictating
+                      ? 'border-rose-500 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {dictating ? <Square className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                  {dictating ? 'Stop' : 'Dictate'}
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="audio/*,.mp3,.wav,.m4a,.ogg,.webm"
+                  aria-label="Upload audio file for speech-to-text"
+                  onChange={(e) => void handleAudioFileSelected(e)}
+                  className="sr-only"
+                />
+                <button
+                  type="button"
+                  disabled={sending || dictating || transcribing}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors"
+                >
+                  <Upload className="w-3 h-3" />
+                  {transcribing ? 'Converting…' : 'MP3 → Text'}
+                </button>
+              </div>
+            </div>
             <textarea
               id="live-message"
               rows={2}
-              maxLength={80}
+              maxLength={96}
               value={message}
-              onChange={(e) => setMessage(e.target.value)}
-              placeholder="Keep short for faster bursts (e.g. Hello!)"
+              onChange={(e) => {
+                setMessage(e.target.value);
+                setSpeechNotice(null);
+              }}
+              placeholder="Type, dictate, or upload a short MP3/WAV clip"
               className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             />
             <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-500 mt-1">
               <span>{payloadEstBytes} / {LIVE_MAX_PAYLOAD_BYTES} bytes on air</span>
               <span>Est. audio ~{estDurationSec.toFixed(1)} s</span>
             </div>
+            {transcribing && transcribeStatus && (
+              <div className="mt-2 space-y-1 bg-slate-50 border border-slate-200 rounded px-2.5 py-2">
+                <p className="text-[11px] font-mono text-slate-700">{transcribeStatus}</p>
+                {transcribePercent !== null && (
+                  <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-blue-600 transition-all duration-100"
+                      style={{ width: `${Math.min(100, Math.max(0, transcribePercent))}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+            {!transcribing && speechNotice && (
+              <p className="mt-1.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                {speechNotice}
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3 text-xs">
@@ -533,6 +728,14 @@ export function LiveLinkView() {
                 onChange={(e) => setAutoRelay(e.target.checked)}
               />
               Act as relay node (forward packets meant for other phones)
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoSpeak}
+                onChange={(e) => setAutoSpeak(e.target.checked)}
+              />
+              Read received messages aloud (Text-to-Speech)
             </label>
           </div>
 
@@ -716,7 +919,19 @@ export function LiveLinkView() {
                       <span>{item.time}</span>
                     </div>
                     <p className="text-sm font-medium text-slate-900 break-words">{item.text}</p>
-                    <p className="text-[11px] font-mono text-slate-500">{item.meta}</p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] font-mono text-slate-500">{item.meta}</p>
+                      {item.direction === 'received' && isTtsSupported() && (
+                        <button
+                          type="button"
+                          onClick={() => void speakReceivedMessage(item.id, item.text)}
+                          className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-50 transition-colors"
+                        >
+                          {speakingId === item.id ? <Square className="w-2.5 h-2.5" /> : <Volume2 className="w-3 h-3" />}
+                          {speakingId === item.id ? 'Stop' : 'Speak'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
